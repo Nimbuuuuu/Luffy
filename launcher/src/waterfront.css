@@ -1,0 +1,132 @@
+:root {
+  --rail-width: 198px;
+  --r: 11px;
+  --r-in: 8px;
+}
+
+:root:not([data-theme]),
+:root[data-theme="ember"] {
+  --bg: #10171a;
+  --bg-elevated: #151e21;
+  --surface: #202b2f;
+  --surface-hover: #2d3b3f;
+  --border: #2b393c;
+  --border-strong: #4b5b60;
+  --fg: #f0f4f4;
+  --fg-muted: #b0bfc3;
+  --fg-subtle: #92a5aa;
+  --accent: #c5f36e;
+  --accent-fg: #14200b;
+  --ok: #c5f36e;
+}
+
+.rail-nav .nav-item {
+  min-height: 42px;
+  border-radius: 10px;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.rail-nav .nav-item[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 19%, var(--surface));
+  color: var(--fg);
+}
+
+.rail-nav .nav-item[aria-selected="true"]::before {
+  display: none;
+}
+
+.wordmark-name {
+  font-style: normal;
+  letter-spacing: .045em;
+}
+
+.waterfront-hero {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: end;
+  min-height: 304px;
+  overflow: clip;
+  border: 1px solid #2c4246;
+  border-radius: 14px;
+  background: #142428 url('./assets/claude-waterfront.jpg') center 48% / cover no-repeat;
+  color: #f7f9f9;
+}
+
+.waterfront-hero::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  content: "";
+  background: linear-gradient(90deg, #091013f2 0%, #0a1215bc 36%, #0a12152d 71%, transparent 100%),
+    linear-gradient(0deg, #090f12b0 0%, transparent 62%);
+}
+
+.waterfront-copy {
+  padding: clamp(22px, 4vw, 49px);
+}
+
+.waterfront-copy h2 {
+  max-width: 14ch;
+  margin: 0 0 22px;
+  font: 800 clamp(36px, 5.8vw, 71px) / .99 var(--font-display);
+  letter-spacing: -.035em;
+}
+
+.waterfront-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.waterfront-actions .btn {
+  min-height: 40px;
+  border: 1px solid #718187;
+  background: #172125e8;
+  color: #f7f9f9;
+}
+
+.waterfront-actions .btn.primary {
+  border-color: transparent;
+  background: #c5f36e;
+  color: #15240b;
+}
+
+.waterfront-actions .btn:hover:not(:disabled) {
+  filter: brightness(1.12);
+}
+
+.waterfront-actions .btn:disabled {
+  opacity: .62;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-nav .nav-item {
+    transition: none;
+  }
+}
+
+.page-head:has(#play-folder:not([hidden])) {
+  position: relative;
+  padding-inline-end: 146px;
+}
+
+#play-folder {
+  position: absolute;
+  inset-inline-end: 0;
+  inset-block-start: 0;
+}
+
+.rail .rail-link {
+  --link-bg: var(--surface);
+  --link-hi: var(--surface-hover);
+  border: 1px solid var(--border);
+}
+
+.play-stack .facts-bar {
+  margin-top: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
