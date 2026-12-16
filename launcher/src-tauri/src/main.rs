@@ -256,16 +256,23 @@ async fn import_runtime(
 
 #[tauri::command]
 async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
-        .await
-        .map_err(|error| error.to_string())?
+    Ok(updater::UpdateInfo {
+        current_version: updater::CURRENT_VERSION.to_owned(),
+        latest_version: updater::CURRENT_VERSION.to_owned(),
+        update_available: false,
+        release_name: format!("v{}", updater::CURRENT_VERSION),
+        release_url: String::new(),
+        notes: String::new(),
+        asset_url: None,
+        asset_size: None,
+        checksums_url: None,
+        source: "Local".to_owned(),
+    })
 }
 
 #[tauri::command]
 async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
-    async_runtime::spawn_blocking(|| reply(updater::previous_releases()))
-        .await
-        .map_err(|error| error.to_string())?
+    Ok(Vec::new())
 }
 
 #[tauri::command]
@@ -284,7 +291,7 @@ async fn install_update(
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
                 !state.runner.busy(),
-                "Stop VODKA before installing an update"
+                "Stop Luffy before installing an update"
             );
             freeze_for_update(&state.settings_io, || {
                 updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
@@ -295,16 +302,8 @@ async fn install_update(
     .map_err(|error| error.to_string())?
 }
 
-/// Community links the launcher may open. Only these fixed URLs are accepted.
-const COMMUNITY_LINKS: &[(&str, &str)] = &[
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
-    ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
-    ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
-];
-
-/// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
-/// launcher's own folder when vodka.exe is not chosen yet.
+/// The folder `Luffy.exe` runs from (its runtimes, the MFG ini), or the
+/// launcher's own folder when Luffy.exe is not chosen yet.
 fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
     process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())
 }
@@ -343,26 +342,6 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
         return Err("Stop the current operation before importing saves.".into());
     }
     reply(save_import::import_saves(&source, &data_dir))
-}
-
-#[tauri::command]
-fn open_link(name: String) -> Reply<()> {
-    reply((|| {
-        let url = COMMUNITY_LINKS
-            .iter()
-            .find(|(key, _)| *key == name)
-            .map(|(_, url)| *url)
-            .context("Unknown link")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(url)
-            .spawn()
-            .context("Opening the link in your browser")?;
-        Ok(())
-    })())
 }
 
 #[tauri::command]
@@ -451,12 +430,12 @@ static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 #[cfg(windows)]
 fn window_error_message(error: &str, runtime_available: bool) -> String {
-    let mut message = format!("VODKA could not open the launcher window.\n\n{error}");
+    let mut message = format!("Luffy could not open the launcher window.\n\n{error}");
     if !runtime_available {
         message.push_str(
             "\n\nThe launcher uses Microsoft Edge WebView2 to display its interface. \
              Windows could not detect the runtime. Install or repair the Evergreen WebView2 Runtime, \
-             then reopen the launcher.\n\nhttps://developer.microsoft.com/en-us/microsoft-edge/webview2/",
+             then reopen the launcher.",
         );
     }
     message
@@ -470,7 +449,7 @@ fn show_window_error(error: &tauri::Error) {
     let message = window_error_message(&error.to_string(), tauri::webview_version().is_ok());
     // The webview failed to open, so there is no parent window or web UI to show this error.
     unsafe {
-        let _ = MessageBoxW(None, &HSTRING::from(message), w!("VODKA Launcher"), MB_OK | MB_ICONERROR);
+        let _ = MessageBoxW(None, &HSTRING::from(message), w!("Luffy Launcher"), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -557,14 +536,13 @@ fn main() {
             open_mods_folder,
             toggle_vise,
             toggle_vise_item,
-            open_link,
             pc_checks,
             pc_fix,
             find_saves,
             import_saves,
         ])
         .run(tauri::generate_context!())
-        .expect("LARP Launcher failed to start");
+        .expect("Luffy Launcher failed to start");
 }
 
 // Preserve existing installations without selecting a developer-specific drive
@@ -586,7 +564,9 @@ fn release_only_reuses_an_existing_legacy_configuration() {
 }
 
 fn portable_directory(dir: &Path) -> bool {
-    dir.join("launcher-config.json").is_file() || dir.join("vodka-portable.txt").is_file()
+    dir.join("launcher-config.json").is_file()
+        || dir.join("luffy-portable.txt").is_file()
+        || dir.join("vodka-portable.txt").is_file()
 }
 
 #[test]

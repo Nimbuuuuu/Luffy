@@ -481,7 +481,7 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
   const isPagefileOom = /^Windows ran out of virtual memory \/ pagefile/i.test(raw)
   const gpuCode = /^GPU (?:failure|Driver Reset \/ Device Removed) \(0x(887a000[567])\)/i.exec(raw)?.[1]
   const isVramOom = /^Out of VRAM\b/i.test(raw)
-  if (/internal VODKA error|0xc0000409/i.test(raw) && !isVramOom) {
+  if (/internal (?:VODKA|Luffy) error|0xc0000409/i.test(raw) && !isVramOom) {
     return { text: raw, actions: [logs] }
   }
   const missingFixes = setupChecks.filter(isBulkSetupFix)
@@ -739,7 +739,7 @@ function getPageTitleHtml(): string {
   if (tab !== 'Play') return esc(t(tab))
   if (process?.active && process.kind === 'play') return tx('Playing')
   if (process?.active && process.kind === 'shaders') return esc(t('Prepare Shaders'))
-  if (!ready) return tx('Set up VODKA')
+  if (!ready) return tx('Set up Luffy')
   return esc(t('Ready to play'))
 }
 
@@ -748,7 +748,7 @@ function getTopbarSubtitle(): string {
     case 'Play':
       return ready
         ? t('Changes save automatically')
-        : t('Select the game folder and vodka.exe.')
+        : t('Select the game folder and Luffy.exe.')
     case 'Setup':
       return t('Check your PC for common problems.')
     case 'Settings':
@@ -1174,7 +1174,7 @@ function renderFirstRunSetup(): string {
         <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
-            <strong>${tx('Locate vodka.exe')}</strong>
+            <strong>${tx('Locate Luffy.exe')}</strong>
             <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
               step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? backendText(pathStates.larpExe.detail) : t('Found automatically when placed beside the launcher'),
             )}</small>
@@ -2372,13 +2372,8 @@ function drawSettingsTabContent(): void {
       <div class="flat-rows">
         <div class="setting-row">
           <div class="setting-info">
-            <span class="setting-label">${tx('VODKA version')}</span>
-            <p class="setting-desc"><bdi dir="ltr">v${esc(boot.appVersion)}</bdi></p>
-          </div>
-          <div class="setting-control-cell">
-            <button type="button" class="btn sm" data-action="previous-versions">
-              ${icons.revert}<span>${tx('Previous versions')}</span>
-            </button>
+            <span class="setting-label">${tx('Luffy version')}</span>
+            <p class="setting-desc"><bdi dir="ltr">v${esc(boot.appVersion)} · Luffy by Nimbu</bdi></p>
           </div>
         </div>
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
@@ -2390,7 +2385,7 @@ function drawSettingsTabContent(): void {
           <div class="setting-row">
             <div class="setting-info">
               <span class="setting-label">${tx('Coming from LarpCity?')}</span>
-              <p class="setting-desc">${tx('Bring your story saves over. Your current VODKA saves are backed up first, never deleted.')}</p>
+              <p class="setting-desc">${tx('Bring your story saves over. Your current Luffy saves are backed up first, never deleted.')}</p>
             </div>
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-action="show-saves">
@@ -2644,7 +2639,7 @@ function renderRuntimes(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${runtimeLoading ? t('Verifying local runtime SHA-256 digests…') : t('Configure vodka.exe first to inspect runtimes.')}</div>`
+    : `<div class="empty-state">${runtimeLoading ? t('Verifying local runtime SHA-256 digests…') : t('Configure Luffy.exe first to inspect runtimes.')}</div>`
 
   return `
     <div class="runtimes-stack">
@@ -2658,7 +2653,7 @@ function renderRuntimes(): string {
             </span>
           </div>
           <div class="runtimes-dir">
-            <span class="runtimes-dir-text" title="${esc(root || t('Not configured'))}">${esc(root || t('Configure vodka.exe to set runtime directory'))}</span>
+            <span class="runtimes-dir-text" title="${esc(root || t('Not configured'))}">${esc(root || t('Configure Luffy.exe to set runtime directory'))}</span>
             ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${tx('Copy runtime folder path')}" aria-label="${tx('Copy runtime folder path')}">${icons.copy}</button>` : ''}
           </div>
         </div>
@@ -3667,10 +3662,6 @@ async function applySetupFix(id: string): Promise<boolean> {
         }
       }
       setupResults[id] = t('Recommended settings applied.')
-    } else if (id === 'gpu') {
-      await invoke<void>('open_link', { name: 'larpcity-releases' })
-    } else if (id === 'driver') {
-      await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
       setupResults[id] = await invoke<string>('pc_fix', { config, id })
     }
@@ -3769,7 +3760,7 @@ function renderSaves(): string {
           <h2 class="card-title" id="saves-heading" tabindex="-1">${tx('Coming from LarpCity?')}</h2>
         </div>
         <p class="runtime-detail">${tx('Save destination')} <bdi dir="ltr" class="mod-path">${esc(dataDir)}</bdi></p>
-        <p class="runtime-detail">${tx('Bring your story saves over. Your current VODKA saves are backed up first, never deleted.')}</p>
+        <p class="runtime-detail">${tx('Bring your story saves over. Your current Luffy saves are backed up first, never deleted.')}</p>
       </div>
       <div class="runtimes-top-actions">
         <button type="button" class="btn sm" id="saves-browse" data-action="saves-browse">${icons.folder}<span>${tx('Pick folder')}</span></button>
@@ -4018,9 +4009,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'open-logs':
       await invoke<void>('open_logs')
       break
-    case 'open-link':
-      await invoke<void>('open_link', { name: triggerBtn?.dataset.link ?? '' })
-      break
     case 'setup-recheck':
       setupResults = {}
       await refreshSetup()
@@ -4096,7 +4084,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
 }
 
 /* ============================================================================
- * Auto-Updater (GitHub Releases, git.gtahub.st mirror)
+ * Auto-Updater (Local Stub)
  * ============================================================================ */
 
 // Lock the editable regions, keeping the progress banner and window buttons
@@ -4134,10 +4122,10 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Checking…')}</span>`
     } else if (updateInfo?.updateAvailable) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Update v{0}', updateInfo.latestVersion)}</span>`
-      railBtn.title = t('VODKA v{0} is available — click to install', updateInfo.latestVersion)
+      railBtn.title = t('Luffy v{0} is available — click to install', updateInfo.latestVersion)
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Check updates')}</span>`
-      railBtn.title = t('VODKA v{0} — check for updates (GitHub, mirror git.gtahub.st)', version)
+      railBtn.title = t('Luffy v{0}', version)
     }
   }
 
@@ -4177,8 +4165,8 @@ function drawUpdateUi(): void {
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
-          <strong>${tx('VODKA v{0} is available', updateInfo.latestVersion)}</strong>
-          <small>${tx('Installed v{0}{1} · Verified with SHA-256 from {2}', updateInfo.currentVersion, sizeText, updateInfo.source ?? 'GitHub')}</small>
+          <strong>${tx('Luffy v{0} is available', updateInfo.latestVersion)}</strong>
+          <small>${tx('Installed v{0}{1}', updateInfo.currentVersion, sizeText)}</small>
         </div>
         <div class="update-banner-actions">
           <button type="button" class="btn sm ghost" data-action="dismiss-update">${tx('Later')}</button>
@@ -4205,7 +4193,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     if (info.updateAvailable) {
       updateDismissed = false
     } else if (manual) {
-      setNotice(t('VODKA v{0} is up to date.', info.currentVersion))
+      setNotice(t('Luffy v{0} is up to date.', info.currentVersion))
     }
   } catch (error) {
     if (manual) setNotice(error, true)
@@ -4265,8 +4253,8 @@ async function showPreviousVersions(): Promise<void> {
     next.onclick = () => {
       const version = picker.value
       if (!versions.some(v => v.latestVersion === version)) return
-      title.textContent = t('Install VODKA v{0}?', version)
-      status.textContent = t('This replaces VODKA and its launcher. Your game and saves stay in place. Older versions may ignore newer settings.')
+      title.textContent = t('Install Luffy v{0}?', version)
+      status.textContent = t('This replaces Luffy and its launcher. Your game and saves stay in place. Older versions may ignore newer settings.')
       picker.parentElement!.hidden = true
       next.textContent = t('Install and restart')
       cancel.focus()
@@ -4285,7 +4273,7 @@ async function showPreviousVersions(): Promise<void> {
 async function installUpdate(version?: string): Promise<void> {
   if (updateInstalling || modsBusy || setupBusy) return
   if (isBusyProcess()) {
-    setNotice(t('Stop VODKA before installing an update.'), true)
+    setNotice(t('Stop Luffy before installing an update.'), true)
     return
   }
   if (runtimeBusy) {
@@ -4791,9 +4779,9 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
+          <div class="wordmark" data-tauri-drag-region aria-label="Luffy by Nimbu">
             <span class="wordmark-name" data-tauri-drag-region>Luffy</span>
-            <span class="wordmark-by" data-tauri-drag-region>by skuza</span>
+            <span class="wordmark-by" data-tauri-drag-region>by Nimbu</span>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${TABS.map(
@@ -4810,18 +4798,7 @@ function mountShell(): void {
               </button>`,
             ).join('')}
           </nav>
-          <div class="rail-footer">
-            <div class="rail-links">
-              <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
-                <span class="rail-link-icon">${icons.chat}</span>
-                <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
-              </button>
-              <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="${tx('Support VODKA on Ko-fi')}">
-                <span class="rail-link-icon">${icons.kofi}</span>
-                <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
-              </button>
-            </div>
-          </div>
+          <div class="rail-footer"></div>
         </aside>
 
         <div class="workspace">
@@ -4832,7 +4809,7 @@ function mountShell(): void {
                 <p class="page-meta" id="topbar-meta"></p>
                 <button type="button" class="btn sm" id="play-folder" data-pick="gameDir">${icons.folder}<span>${tx('Game folder')}</span></button>
               </header>
-              <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
+              <div class="update-banner" id="update-banner" role="region" aria-label="${tx('Luffy update')}" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
             </div>

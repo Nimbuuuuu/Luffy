@@ -1288,7 +1288,7 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
         at.push('…');
     }
     format!(
-        "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (Console → Open Logs Folder).",
+        "{} stopped on an internal Luffy error{code}: {at}. Restart Luffy; if it still happens, share your logs (Console → Open Logs Folder).",
         kind.label()
     )
 }
@@ -1441,7 +1441,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     } else if lower.lines().next().is_some_and(sdk_throw) {
         "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK in Runtimes."
     } else {
-        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Console -> Open Logs Folder)."
+        "Update your GPU driver and click Play again. If it keeps happening, share your logs (Console -> Open Logs Folder)."
     };
     message.push_str(hint);
     message
@@ -1852,13 +1852,13 @@ mod tests {
         let code = Some(0xC000_0409_u32 as i32);
         for exit in [code, Some(101)] {
             let text = diagnose_run(Kind::Play, exit, panic, "");
-            assert!(text.contains("internal VODKA error") && text.contains("mips.rs:42"));
+            assert!(text.contains("internal Luffy error") && text.contains("mips.rs:42"));
             let pagefile = diagnose_run(Kind::Play, exit, panic, "The paging file is too small (os error 1455)");
             assert!(pagefile.contains("os error 1455"));
             let memory = diagnose_run(Kind::Play, exit, panic, "LLVM ERROR: out of memory");
             assert!(memory.contains("LLVM") && !memory.contains("1455"));
             let gpu = diagnose_run(Kind::Play, exit, panic, "larp: host GPU failure: device removed");
-            assert!(gpu.contains("GPU failure") && !gpu.contains("internal VODKA error"));
+            assert!(gpu.contains("GPU failure") && !gpu.contains("internal Luffy error"));
         }
         let fault = "unhandled exception 0xc0000409 at other.dll+0x1234";
         for text in [
@@ -1866,7 +1866,7 @@ mod tests {
             diagnose_run(Kind::Play, code, panic, fault),
             diagnose_run(Kind::Play, Some(0xC000_0005_u32 as i32), panic, ""),
         ] {
-            assert!(!text.contains("internal VODKA error") && !text.contains("VRAM"), "{text}");
+            assert!(!text.contains("internal Luffy error") && !text.contains("VRAM"), "{text}");
         }
     }
 
@@ -1911,7 +1911,7 @@ mod tests {
             Some(101),
             "panicked at crates\\larp-shader\\src\\emit\\bitcode\\opt.rs:4211:27:",
         );
-        assert!(text.contains("internal VODKA error (0x00000065)"));
+        assert!(text.contains("internal Luffy error (0x00000065)"));
         assert!(text.contains("opt.rs:4211"));
         assert!(!text.contains("VRAM"));
     }

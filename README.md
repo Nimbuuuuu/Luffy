@@ -58,8 +58,6 @@ Run `Luffy.Launcher.exe` inside `dist\Luffy-win64\`.
 
 ## Build from Source
 
-See [BUILD_GUIDE.md](BUILD_GUIDE.md) and [PROJECT_STRUCTURE.md](PROJECT_STRUCTURE.md) for full details.
-
 ```powershell
 # 1. Run workspace checks & tests
 cargo test --workspace
@@ -78,15 +76,3 @@ cd ..\..
 # 4. Download & verify D3D12 Agility SDK 1.620.2 + SDL3 into dist\Luffy-win64\
 .\scripts\get-runtimes.ps1 -Destination dist\Luffy-win64 -Components D3D12,SDL3 -Confirm:$false
 ```
-
----
-
-## Phase 1 & 2 Technical Reports
-- [SOURCE_COMPARISON.md](SOURCE_COMPARISON.md) — Function-level comparison across Vodka, ReVive, DarlingLucia, Vodka-RDNA, and Victory-Bogdy
-- [RENDERING_AUDIT.md](RENDERING_AUDIT.md) — Split-lighting striping/banding fix (`#2784`), GPU detiling, and D3D12 correctness audit
-- [SHADER_CORRECTNESS.md](SHADER_CORRECTNESS.md) — Guest RDNA2/GFX10 preservation, DXC fixes, and Wave32/FP16 validation
-- [RAY_TRACING_REPORT.md](RAY_TRACING_REPORT.md) — Tier 1.2 detection and synthetic DXR `RayQuery`/TLAS verification
-- [PIPELINE_BENCHMARK.md](PIPELINE_BENCHMARK.md) — Cold vs warm `ID3D12PipelineLibrary` throughput across 1/2/4/8 workers
-- [MEMORY_REPORT.md](MEMORY_REPORT.md) — 8 GB RTX 5060 DXGI VRAM budget & WDDM commit measurements
-- [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md) & [REGRESSION_RESULTS.md](REGRESSION_RESULTS.md)
-- [CLEANUP_REPORT.md](CLEANUP_REPORT.md), [ARCHITECTURE.md](ARCHITECTURE.md), [KNOWN_ISSUES.md](KNOWN_ISSUES.md), [CHANGELOG.md](CHANGELOG.md)
