@@ -1311,5 +1311,7 @@ export default {
   "{0}/{1} Verified": "Проверено {0}/{1}",
   "{0}/{1} runtimes verified": "Проверено компонентов: {0}/{1}",
   "−1 Level": "−1 уровень",
-  "−2 Levels": "−2 уровня"
+  "−2 Levels": "−2 уровня",
+  "Validator": "Валидатор",
+  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Точность Xbox, DXR, конвейеры, память и фрейм-пейсинг"
 } satisfies Record<string, string>

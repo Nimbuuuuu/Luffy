@@ -1252,5 +1252,7 @@ export default {
   "{0}/{1} runtimes verified": "已校验 {0}/{1} 项运行库",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「电脑检查」中还有 {1} 项修复{2}尚未应用（{3}）。请在下方应用后重试。",
   "−1 Level": "降低 1 级",
-  "−2 Levels": "降低 2 级"
+  "−2 Levels": "降低 2 级",
+  "Validator": "验证器",
+  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Xbox 精度、DXR、管线、显存与帧步调"
 } satisfies Record<string, string>

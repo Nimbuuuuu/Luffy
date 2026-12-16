@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
 use windows::core::{Interface, PCWSTR};
 
@@ -49,6 +50,10 @@ pub struct MemorySnapshot {
     pub shared_used_mb: f64,
     pub working_set_mb: f64,
     pub private_commit_mb: f64,
+    pub sys_total_ram_mb: f64,
+    pub sys_avail_ram_mb: f64,
+    pub sys_commit_total_mb: f64,
+    pub sys_commit_avail_mb: f64,
 }
 
 impl GpuCtx {
@@ -193,6 +198,11 @@ impl GpuCtx {
                 (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
                 pmc.cb,
             )?;
+            let mut ms = MEMORYSTATUSEX {
+                dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            GlobalMemoryStatusEx(&mut ms)?;
             let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
             Ok(MemorySnapshot {
                 vram_budget_mb: mb(local.Budget),
@@ -200,6 +210,10 @@ impl GpuCtx {
                 shared_used_mb: mb(non_local.CurrentUsage),
                 working_set_mb: mb(pmc.WorkingSetSize as u64),
                 private_commit_mb: mb(pmc.PrivateUsage as u64),
+                sys_total_ram_mb: mb(ms.ullTotalPhys),
+                sys_avail_ram_mb: mb(ms.ullAvailPhys),
+                sys_commit_total_mb: mb(ms.ullTotalPageFile),
+                sys_commit_avail_mb: mb(ms.ullAvailPageFile),
             })
         }
     }
@@ -419,6 +433,21 @@ impl GpuCtx {
             },
         });
         b
+    }
+
+    pub fn timestamp_frequency(&self) -> Result<u64> {
+        unsafe { Ok(self.queue.GetTimestampFrequency()?) }
+    }
+
+    pub fn create_timestamp_query_heap(&self, count: u32) -> Result<ID3D12QueryHeap> {
+        let desc = D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            Count: count,
+            NodeMask: 0,
+        };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        unsafe { self.device.CreateQueryHeap(&desc, &mut heap)? };
+        heap.context("CreateQueryHeap returned null")
     }
 }
 

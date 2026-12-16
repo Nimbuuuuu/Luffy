@@ -998,6 +998,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let waited = started.elapsed();
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
     if waited >= Duration::from_millis(50) {
+        crate::validator::emit_pipeline_stall(&p.key, waited.as_secs_f64() * 1000.0, made_here_flag);
         let kind = if p.computes() {
             "compute"
         } else if p.lasting() {

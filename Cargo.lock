@@ -426,6 +426,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "luffy-validator"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "larp-core",
+ "larp-formats",
+ "larp-game",
+ "larp-pipeline",
+ "larp-shader",
+ "luffy-gpu-check",
+ "windows",
+ "zlib-rs",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

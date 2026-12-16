@@ -11,6 +11,7 @@ mod runtimes;
 mod save_import;
 mod settings;
 mod updater;
+mod validator;
 
 use std::{
     fs,
@@ -30,6 +31,7 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
     runner: process::Runner,
+    validator: validator::ValidatorRunner,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -49,6 +51,7 @@ struct Bootstrap {
     single_key_actions: &'static [&'static str],
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    initial_tab: Option<String>,
 }
 
 #[tauri::command]
@@ -57,6 +60,10 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
+    let initial_tab = std::env::args()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find_map(|w| (w[0] == "--tab").then(|| w[1].clone()));
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),
@@ -66,6 +73,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         single_key_actions: bindings::SINGLE_KEY_ACTIONS,
         definitions: settings::definitions(),
         notice,
+        initial_tab,
     }
 }
 
@@ -345,6 +353,112 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
 }
 
 #[tauri::command]
+async fn validator_profiles(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    reference_profile: Option<String>,
+) -> Reply<serde_json::Value> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply(validator::load_profiles(&base, &larp_exe, reference_profile.as_deref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn validator_start(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    request: validator::ValidatorRunRequest,
+) -> Reply<()> {
+    reply(validator::start_validation(
+        app,
+        state.validator.clone(),
+        state.base.clone(),
+        larp_exe,
+        request,
+    ))
+}
+
+#[tauri::command]
+fn validator_stop(state: State<'_, Launcher>) -> Reply<()> {
+    reply(validator::stop_validation(&state.validator))
+}
+
+#[tauri::command]
+async fn validator_compare_images(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    reference: String,
+    capture: String,
+    ref_meta: Option<String>,
+    cap_meta: Option<String>,
+) -> Reply<serde_json::Value> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply(validator::compare_images(
+            &base,
+            &larp_exe,
+            &reference,
+            &capture,
+            ref_meta.as_deref(),
+            cap_meta.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn validator_compare_builds(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    baseline: String,
+    candidate: String,
+) -> Reply<serde_json::Value> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(validator::compare_builds(&base, &larp_exe, &baseline, &candidate)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn validator_list_reports(state: State<'_, Launcher>) -> Vec<validator::ReportEntry> {
+    validator::list_reports(&state.base)
+}
+
+#[tauri::command]
+fn validator_read_text(path: PathBuf) -> Reply<String> {
+    reply(fs::read_to_string(&path).with_context(|| format!("Reading {}", path.display())))
+}
+
+#[tauri::command]
+fn validator_export_report(source: PathBuf, destination: PathBuf) -> Reply<()> {
+    reply(fs::copy(&source, &destination).map(|_| ()).with_context(|| format!("Exporting to {}", destination.display())))
+}
+
+#[tauri::command]
+fn validator_read_image_data_url(path: PathBuf) -> Reply<String> {
+    reply(validator::read_image_data_url(&path))
+}
+
+#[tauri::command]
+fn validator_open_reports_folder(state: State<'_, Launcher>) -> Reply<()> {
+    reply((|| {
+        let dir = validator::reports_dir(&state.base);
+        fs::create_dir_all(&dir)?;
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("Windows folder not found")?
+            .join("explorer.exe");
+        process::command(explorer).arg(dir).spawn()?;
+        Ok(())
+    })())
+}
+
+#[tauri::command]
 fn list_mods(config: Config) -> mods::ModList {
     mods::list(&config)
 }
@@ -489,6 +603,7 @@ fn main() {
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
+                validator: validator::ValidatorRunner::default(),
             });
             let window = &app.config().app.windows[0];
             let result = tauri::WebviewWindowBuilder::from_config(app, window)?
@@ -508,6 +623,7 @@ fn main() {
                     return;
                 }
                 let _ = window.state::<Launcher>().runner.stop();
+                let _ = validator::stop_validation(&window.state::<Launcher>().validator);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -540,6 +656,16 @@ fn main() {
             pc_fix,
             find_saves,
             import_saves,
+            validator_profiles,
+            validator_start,
+            validator_stop,
+            validator_compare_images,
+            validator_compare_builds,
+            validator_list_reports,
+            validator_read_text,
+            validator_export_report,
+            validator_read_image_data_url,
+            validator_open_reports_folder,
         ])
         .run(tauri::generate_context!())
         .expect("Luffy Launcher failed to start");

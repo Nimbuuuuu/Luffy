@@ -22,8 +22,10 @@ Everything runs from one self-contained directory (`dist\Luffy-win64\`):
 
 | File / Folder | Purpose |
 | :--- | :--- |
-| `Luffy.Launcher.exe` | Tauri v2 **WaveLauncher** GUI — selects game folder, manages Xbox Accuracy / graphics settings, checks runtimes, prepares shaders, shows logs, and launches `Luffy.exe`. |
+| `Luffy.Launcher.exe` | Tauri v2 **WaveLauncher** GUI — selects game folder, manages Xbox Accuracy / graphics settings, checks runtimes, prepares shaders, hosts the 10-page **Validator** suite, shows logs, and launches `Luffy.exe`. |
 | `Luffy.exe` | Main compatibility runtime (`apps/larp`). Emulates Xbox/GDK APIs (`larp-hle`), translates guest Xbox RDNA2/GFX10 shaders to DXIL (`larp-shader`), and executes on host D3D12 + DXR (`larp-gpu`). |
+| `Luffy.Dev.exe` | Diagnostic runtime (`--profile diag --features diagnostics`) with live validation telemetry hooks (`LARP_VALIDATOR_LOG`). |
+| `luffy-validator.exe` | Phase 3 Xbox Accuracy & Performance Validator (`apps/luffy-validator`) — GUI (`gui` / Tauri Validator tab) & CLI suite for standalone D3D12/DXR/VRAM/pipeline verification, image/sequence SSIM/PSNR/heatmaps, and build regression diffs. |
 | `luffy-gpu-check.exe` | Standalone Direct3D 12 + DXR + Pipeline Benchmark + 8 GB VRAM stress harness (`apps/luffy-gpu-check`). Validates hardware without game files. |
 | `D3D12\D3D12Core.dll` | Microsoft Direct3D 12 Agility SDK `1.620.2` (required by `apps/larp/src/agility.rs` for `ID3D12Device15` byte views). |
 | `SDL3.dll` | SDL 3.4.20 controller input support. |
@@ -39,9 +41,11 @@ From `dist\Luffy-win64\` in PowerShell:
 ```powershell
 .\Luffy.exe config
 .\luffy-gpu-check.exe
+.\luffy-validator.exe run --mode standalone --bench-pipelines
 ```
 `.\Luffy.exe config` prints your live DXGI GPU, driver version, DXR tier (`Tier 1.1` / `Tier 1.2`), Xbox Accuracy defaults (`upscaler=off`, `frame_gen=off`, `ray_tracing=on`, `frame_rate_cap=30`), cache/data directories, and dependency checks.  
-`.\luffy-gpu-check.exe` (or `.\luffy-gpu-check.exe --debug-layer` for D3D12 GPU-Based Validation) runs synthetic D3D12 compute, pitch, wave32, FP16, mipmap, alpha/depth, DXR `RayQuery` + TLAS update, multi-worker `ID3D12PipelineLibrary` cold/warm benchmarks, and 8 GB DXGI VRAM residency stress checks directly on your NVIDIA RTX GPU.
+`.\luffy-gpu-check.exe` (or `.\luffy-gpu-check.exe --debug-layer` for D3D12 GPU-Based Validation) runs synthetic D3D12 compute, pitch, wave32, FP16, mipmap, alpha/depth, DXR `RayQuery` + TLAS update, multi-worker `ID3D12PipelineLibrary` cold/warm benchmarks, and 8 GB DXGI VRAM residency stress checks directly on your NVIDIA RTX GPU.  
+`.\luffy-validator.exe run` outputs JSON/CSV/HTML validation reports across graphics correctness, calibrated DXR passes, `VICPSOS1` pipeline analysis, 8 GB VRAM residency, PresentMon/runtime frame pacing, and build-to-build regression diffs (also integrated inside `Luffy.Launcher.exe` under the **Validator** tab).
 
 ### 2. Launch with the GUI WaveLauncher
 Run `Luffy.Launcher.exe` inside `dist\Luffy-win64\`.
@@ -62,8 +66,9 @@ Run `Luffy.Launcher.exe` inside `dist\Luffy-win64\`.
 # 1. Run workspace checks & tests
 cargo test --workspace
 
-# 2. Build release runtime + standalone GPU check
-cargo build --release -p larp -p luffy-gpu-check
+# 2. Build release runtime, validator, GPU check & diag build
+cargo build --release -p larp -p luffy-validator -p luffy-gpu-check
+cargo build --profile diag -p larp --features diagnostics
 
 # 3. Build Tauri WaveLauncher
 cd launcher

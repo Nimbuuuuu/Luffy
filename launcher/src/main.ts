@@ -89,10 +89,19 @@ import type {
 } from './types'
 import { backendText } from './backend-text'
 import { esc, navigationIndex, renderChoices, renderSwitch } from './ui'
+import {
+  ValidatorRunStatus,
+  ensureValidatorLoaded,
+  handleValidatorClick,
+  handleValidatorInputChange,
+  onValidatorStatusEvent,
+  renderValidator,
+} from './validator'
 import './theme.css'
 import './style.css'
 import './shell.css'
 import './waterfront.css'
+import './validator.css'
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
@@ -101,6 +110,7 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Mods', label: 'Mods', icon: icons.mods },
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
   { id: 'Console', label: 'Console', icon: icons.console },
+  { id: 'Validator', label: 'Validator', icon: icons.shieldCheck },
 ]
 
 const TITLE_CASE: Values = {
@@ -763,6 +773,8 @@ function getTopbarSubtitle(): string {
     }
     case 'Console':
       return t('{0} lines captured', logLines.length.toLocaleString(getLanguage()))
+    case 'Validator':
+      return t('Xbox accuracy, DXR, pipelines, memory & frame pacing')
   }
 }
 
@@ -3021,6 +3033,9 @@ function renderPane(): void {
       appendConsoleLines(logLines, true)
       wireConsoleScroll()
       break
+    case 'Validator':
+      replaceContent(pane, renderValidator(config))
+      break
   }
 
   updateChrome()
@@ -3832,6 +3847,12 @@ function selectTab(next: Tab, focus = false): void {
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
     if (tab === 'Mods') void refreshMods()
+    if (tab === 'Validator') {
+      void ensureValidatorLoaded(config, () => {
+        if (tab === 'Validator') renderPane()
+        updateChrome()
+      })
+    }
   }
   if (focus) el('tab-' + next)?.focus()
 }
@@ -4312,6 +4333,17 @@ function wireEvents(): void {
     if (!button || (updateInstalling && !button.closest('.win-controls'))) return
 
     try {
+      if (typeof handleValidatorClick === 'function' && await handleValidatorClick(
+        button,
+        config,
+        () => {
+          if (tab === 'Validator') renderPane()
+          updateChrome()
+        },
+        (msg, err) => setNotice(msg, err),
+      )) {
+        return
+      }
       if (button.dataset.uiScale) {
         writeUiScale(button.dataset.uiScale)
         for (const b of document.querySelectorAll<HTMLButtonElement>('[data-ui-scale]')) {
@@ -4434,6 +4466,7 @@ function wireEvents(): void {
   app.addEventListener('change', event => {
     if (updateInstalling) return
     const target = event.target as HTMLInputElement | HTMLSelectElement
+    if (typeof handleValidatorInputChange === 'function' && handleValidatorInputChange(target)) return
     if (target.dataset.mod && target instanceof HTMLInputElement) {
       const action: ModChange = JSON.parse(decodeURIComponent(target.dataset.mod))
       const checked = target.checked
@@ -4502,6 +4535,7 @@ function wireEvents(): void {
     if (updateInstalling) return
     const target = event.target as HTMLInputElement
 
+    if (typeof handleValidatorInputChange === 'function' && handleValidatorInputChange(target)) return
     if (target.dataset.path === 'cacheDir') {
       // Invalidate older checks as soon as typing resumes, before the next blur.
       cacheEdit = { value: target.value }
@@ -4872,6 +4906,9 @@ async function changeLanguage(value: string): Promise<void> {
 async function main(): Promise<void> {
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
+  if (boot.initialTab && TABS.some(entry => entry.id === boot.initialTab)) {
+    tab = boot.initialTab
+  }
   await setLanguage(config.language, boot.systemLanguage).catch(() => setLanguage('en', null))
   mountShell()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
@@ -4926,6 +4963,16 @@ async function main(): Promise<void> {
       updateProgress = payload
       drawUpdateUi()
     }),
+    listen<ValidatorRunStatus>('validator-status', ({ payload }) => {
+      onValidatorStatusEvent(
+        payload,
+        () => {
+          if (tab === 'Validator') renderPane()
+          updateChrome()
+        },
+        (msg, err) => setNotice(msg, err),
+      )
+    }),
   ])
 
   applyThemeToDocument(config.theme)
@@ -4952,6 +4999,12 @@ async function main(): Promise<void> {
 
   // Keep the Play checklist visible while recommendations load in the background.
   void refreshSetup()
+  if (tab === 'Validator') {
+    void ensureValidatorLoaded(config, () => {
+      if (tab === 'Validator') renderPane()
+      updateChrome()
+    })
+  }
 
   void invoke<Hardware>('hardware_info')
     .then(result => {

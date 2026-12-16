@@ -1,10 +1,5 @@
-mod bench;
-mod correctness;
-mod d3d;
-mod dxr;
-
 use anyhow::Result;
-use d3d::GpuCtx;
+use luffy_gpu_check::{bench, correctness, d3d::GpuCtx, dxr};
 
 fn run_suite(debug_layer: bool) -> Result<()> {
     let ctx = GpuCtx::new(debug_layer)?;

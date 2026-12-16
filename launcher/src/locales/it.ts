@@ -1051,5 +1051,7 @@ export default {
   "{0}/{1} Verified": "{0}/{1} verificati",
   "{0}/{1} runtimes verified": "{0}/{1} runtime verificati",
   "−1 Level": "−1 livello",
-  "−2 Levels": "−2 livelli"
+  "−2 Levels": "−2 livelli",
+  "Validator": "Validatore",
+  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Precisione Xbox, DXR, pipeline, memoria e frame pacing"
 } satisfies Record<string, string>

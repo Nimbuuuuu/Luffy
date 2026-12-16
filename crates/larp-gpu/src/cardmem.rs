@@ -407,6 +407,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        crate::validator::emit_pressure_change(level, card_over, used >> 20, budget >> 20);
         tracing::info!(
             level,
             pool_mb = used >> 20,
@@ -479,6 +480,17 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
+    );
+    crate::validator::emit_memory_summary(
+        mb(f.used),
+        mb(f.budget),
+        mb(f.target()),
+        level,
+        free,
+        mb(heaps),
+        mb(taken),
+        mb(crate::mips::kept_bytes()),
+        { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
     );
 }
 

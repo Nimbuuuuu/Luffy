@@ -1051,5 +1051,7 @@ export default {
   "{0}/{1} Verified": "تم التحقق من {0}/{1}",
   "{0}/{1} runtimes verified": "مكونات التشغيل التي تم التحقق منها: {0}/{1}",
   "−1 Level": "خفض مستوى واحد",
-  "−2 Levels": "خفض مستويين"
+  "−2 Levels": "خفض مستويين",
+  "Validator": "أداة التحقق",
+  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "دقة Xbox و DXR وخطوط التظليل والذاكرة وتوقيت الإطارات"
 } satisfies Record<string, string>
