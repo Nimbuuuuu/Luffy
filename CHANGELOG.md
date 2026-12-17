@@ -1,5 +1,20 @@
 # Changelog
 
+## Luffy Performance Reconstruction & Progressive Pipeline Residency (`devlopment`)
+
+### Progressive Pipeline Compilation & Idle PSO Eviction (`Group A`)
+- **Frame-progressive startup (`crates/larp-gpu/src/pipeline/make.rs`, `launcher/src-tauri/src/config.rs`, `launcher/src/controls.ts`):** Switched `lazyPipelines` default to `true` with a one-time `configVersion: 0 -> 1` migration (preserving explicit user overrides at `configVersion >= 1`), removed the `<= 8` CPU / `<= 16 GiB` RAM gate and `LARP_EXPERIMENTAL_EARLY_WORLD=1` prerequisite on `selective_render_wait()`, and ensured draws build drawn/lasting PSOs immediately while queueing unselected manifest entries progressively in the background instead of blocking ~53 minutes on 100k+ unused variants.
+- **LRU/Idle Host PSO Eviction (`crates/larp-gpu/src/pipeline/make/residency.rs`, `pipeline.rs`, `draw.rs`):** Added non-blocking `HostLease` + per-PSO `residency::Track` that releases idle non-common graphics PSOs after `LARP_PIPELINE_EVICT_MS` (default `30,000 ms`, `10 s` sweep interval) while preserving disk pipeline blobs and promoting frequently drawn PSOs (`COMMON_DRAW_FRAMES = 128`) permanently.
+
+### CPU Submission, Queue & Off-Submit Retire (`Group B`)
+- **Default-on detached submission (`crates/larp-gpu/src/submitahead.rs`):** Enabled `LARP_SUBMIT_AHEAD` by default when `crate::host::late()` is active (disable via `LARP_SUBMIT_AHEAD=0`/`off`/`false`) so title `ExecuteCommandLists` calls detach host lists immediately and execute in FIFO order on `larp-submit-ahead`.
+- **Lock-free 32-entry `Published` flight range snapshot (`crates/larp-gpu/src/host.rs`):** Extended `IN_AIR_SEQ` seqlock with exact 32-entry atomic interval arrays (`PUBLISHED_W_*`, `PUBLISHED_C_*`) so `flights_write` and `flights_write_only` avoid `IN_AIR.read()` lock contention across worker threads.
+- **Bounded off-submit retire worker (`crates/larp-gpu/src/retire.rs`, `allocators.rs`, `host.rs`):** Offloaded `ID3D12CommandAllocator::Reset()` and batched `bury()` COM/resource drops onto `larp-retire` (`CAP = 1024`, `LARP_RETIRE_OFF_SUBMIT` default ON).
+
+### 8 GB VRAM & Hardware Ray Tracing Memory Efficiency (`Group C`)
+- **Unified `Pool::Copies` cap & `bufobj` spill (`crates/larp-gpu/src/shadow.rs`):** Bound `CARD_BYTES[0] + MAPPED[0]` under a shared ceiling (~`507 MiB` on 8 GB cards instead of `507 + 444 MiB`), triggered cold copy demotion below `budget - small_card_margin`, and routed overflowing `uploaded_copy` allocations through `shared_buffer` without sacrificing texture quality.
+- **Small-card compaction lead & static BLAS `MINIMIZE_MEMORY` (`crates/larp-gpu/src/cardmem.rs`, `crates/larp-gpu/src/rt.rs`):** Added `384 MiB` `small_card_margin` on `< 7680 MiB` DXGI budgets (`LARP_SMALL_CARD_MARGIN_MB`) and auto-enabled `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY` on static non-update BLASes on `< 9 GiB` DXGI budgets (`LARP_RT_MINIMIZE`).
+
 ## Luffy Phase 2.1 (2026-12-16) — Rendering, DXR, GPU Detile, Async Logging & Standalone RTX 5060 Harness
 
 ### Rendering, Scheduling & Correctness Fixes

@@ -3040,6 +3040,88 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MinimizeMode {
+    Off,
+    Auto,
+    On,
+}
+
+fn minimize_mode_for(raw: Option<&str>) -> MinimizeMode {
+    match raw.map(str::trim) {
+        Some("0" | "off" | "OFF" | "false") => MinimizeMode::Off,
+        Some("1" | "on" | "ON" | "all") => MinimizeMode::On,
+        _ => MinimizeMode::Auto,
+    }
+}
+
+/// Applies `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY`
+/// on non-update BLASes when active (`LARP_RT_MINIMIZE`: default `auto` enables
+/// on `< 9 GiB` DXGI budgets such as 8 GB RTX 5060). Keeping `ALLOW_UPDATE` and
+/// `PERFORM_UPDATE` (`0x21`) excluded guarantees initial builds and in-place
+/// refits share identical D3D12 flags while preserving hardware RT fidelity.
+fn minimize_memory_flags_for(top: bool, flags: u32, tight_vram: bool, mode: MinimizeMode) -> u32 {
+    if top {
+        return flags;
+    }
+    let apply = match mode {
+        MinimizeMode::Off => false,
+        MinimizeMode::On => true,
+        MinimizeMode::Auto => tight_vram,
+    };
+    let update_mask = (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32) | 0x20;
+    let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    let minimize = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+    if apply && (flags & update_mask) == 0 && (flags & fast_trace) == 0 {
+        flags | minimize
+    } else {
+        flags
+    }
+}
+
+fn minimize_memory_flags(top: bool, flags: u32) -> u32 {
+    static MODE: std::sync::OnceLock<MinimizeMode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        minimize_mode_for(std::env::var("LARP_RT_MINIMIZE").ok().as_deref())
+    });
+    static TIGHT_VRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let tight_vram = match TIGHT_VRAM.get() {
+        Some(&v) => v,
+        None => crate::cardmem::figures().is_some_and(|f| {
+            *TIGHT_VRAM.get_or_init(|| f.budget != 0 && f.budget < (9 << 30))
+        }),
+    };
+    minimize_memory_flags_for(top, flags, tight_vram, mode)
+}
+
+fn effective_build_flags(top: bool, flags: u32) -> u32 {
+    minimize_memory_flags(top, fast_trace_flags(top, flags))
+}
+
+#[cfg(test)]
+mod build_flags_tests {
+    use super::*;
+
+    #[test]
+    fn minimize_memory_applies_only_to_static_non_fast_trace_blases() {
+        let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        let minimize = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+
+        // Static BLAS on tight < 9 GiB VRAM gets MINIMIZE_MEMORY.
+        assert_eq!(minimize_memory_flags_for(false, ALLOW_COMPACTION, true, MinimizeMode::Auto), ALLOW_COMPACTION | minimize);
+        // TLAS and cards with >= 9 GiB stay unchanged in Auto mode.
+        assert_eq!(minimize_memory_flags_for(true, ALLOW_COMPACTION, true, MinimizeMode::Auto), ALLOW_COMPACTION);
+        assert_eq!(minimize_memory_flags_for(false, ALLOW_COMPACTION, false, MinimizeMode::Auto), ALLOW_COMPACTION);
+        // Updatable BLASes and in-place refits keep exact prebuild/build/update flag symmetry.
+        assert_eq!(minimize_memory_flags_for(false, allow_update, true, MinimizeMode::On), allow_update);
+        assert_eq!(minimize_memory_flags_for(false, 0x20, true, MinimizeMode::On), 0x20);
+        // Explicit PREFER_FAST_TRACE or Off skips MINIMIZE_MEMORY.
+        assert_eq!(minimize_memory_flags_for(false, fast_trace, true, MinimizeMode::On), fast_trace);
+        assert_eq!(minimize_memory_flags_for(false, ALLOW_COMPACTION, true, MinimizeMode::Off), ALLOW_COMPACTION);
+    }
+}
+
 /// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
 /// An in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query on an
 /// update, avoiding NVIDIA hangs), but the structure keeps the compactability and compacted
@@ -3114,7 +3196,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, flags) as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(effective_build_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {

@@ -14,6 +14,7 @@ Luffy builds upon open-source Xbox Series compatibility layer research and contr
 - **[VictoryX-dev/Revive](https://github.com/VictoryX-dev/Revive)** — Open-source compatibility and runtime instrumentation concepts.
 - **[Praisser/DarlingLucia](https://github.com/Praisser/DarlingLucia)** & **[Androtim/MiniXS](https://github.com/Androtim/MiniXS)** — `mimalloc` commit tuning (`mi_option_page_commit_on_demand`), background pipeline concurrency bounds, and DirectStorage threading balance.
 - **[VGLALALA/vodka-rdna](https://github.com/VGLALALA/vodka-rdna)** — Adapter policy isolation patterns and DXIL/reflection fixes (preserving guest RDNA2/GFX10 console semantics in Luffy while scoping host execution to Windows x64 + NVIDIA RTX).
+- **[fablinoo/kelvaroq](https://github.com/fablinoo/kelvaroq)** (`GPL-3.0-or-later`) — Progressive frame-driven PSO residency & idle eviction (`residency.rs`), lock-free 32-entry `Published` flight range snapshot, bounded `larp-retire` off-submit allocator resets/drops, `< 9 GiB` static BLAS `MINIMIZE_MEMORY` flag, and 8 GB small-card compaction headroom.
 
 ---
 

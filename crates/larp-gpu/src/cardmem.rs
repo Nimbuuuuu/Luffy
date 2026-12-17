@@ -569,16 +569,44 @@ fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
+/// Budgets below 7.5 GiB (such as 8 GB laptop GPUs whose DXGI budget is ~7.1 GiB)
+/// reserve [`SMALL_CARD_MARGIN`] inside compaction/copy-pressure leads to curb
+/// WDDM thrashing without forcing premature texture quality drops.
+const SMALL_CARD_THRESHOLD: u64 = 7680 << 20;
+const DEFAULT_SMALL_CARD_MARGIN: u64 = 384 << 20;
+
+fn parse_small_card_margin_mb(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1 << 20))
+}
+
+pub(crate) fn small_card_margin_for(budget: u64, override_bytes: Option<u64>) -> u64 {
+    if budget == 0 || budget >= SMALL_CARD_THRESHOLD {
+        return 0;
+    }
+    override_bytes.unwrap_or(DEFAULT_SMALL_CARD_MARGIN)
+}
+
+/// Extra safety headroom (`384 MiB` on `< 7680 MiB` DXGI budgets, overrideable
+/// via `LARP_SMALL_CARD_MARGIN_MB`) before triggering copy demotion & mip compaction.
+pub(crate) fn small_card_margin(budget: u64) -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        parse_small_card_margin_mb(std::env::var("LARP_SMALL_CARD_MARGIN_MB").ok().as_deref())
+    });
+    small_card_margin_for(budget, ov)
+}
+
 /// Start checking for stranded texture memory once sampled use passes the
-/// copy placement cap, or sooner if the card is within 256 MiB of its target.
-/// A copy can still spill earlier because [`may_place`] also counts the
-/// request and placements since the sample. Adapted from Arkenoz's VODKA #1008.
+/// copy placement cap, or sooner if the card approaches its target (including
+/// [`small_card_margin`] on 8 GB class cards).
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
     compaction_threshold_for(f, upscaler_on())
 }
 
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
-    f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
+    let lead = (256 << 20).max(small_card_margin(f.budget));
+    f.target().saturating_sub(lead).min(placement_cap(f.budget, upscaler))
 }
 
 fn placement_room() -> u64 {
@@ -742,6 +770,12 @@ mod tests {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+        // The card past its target is unchanged by small-card compaction margin, while 8 GB
+        // budgets keep 384 MiB margin unless overridden via `LARP_SMALL_CARD_MARGIN_MB`.
+        assert_eq!(small_card_margin_for(EIGHT_GB_BUDGET, None), DEFAULT_SMALL_CARD_MARGIN);
+        assert_eq!(small_card_margin_for(EIGHT_GB_BUDGET, Some(256 << 20)), 256 << 20);
+        assert_eq!(small_card_margin_for(16 * GIB, None), 0);
+        assert_eq!(parse_small_card_margin_mb(Some(" 512 ")), Some(512 << 20));
     }
 
     // LarpCity PR #5691: the streaming pressure.
