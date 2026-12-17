@@ -136,6 +136,7 @@ mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+pub mod inspector;
 pub mod validator;
 mod vmcalls;
 mod watch;

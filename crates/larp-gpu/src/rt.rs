@@ -246,6 +246,11 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether hardware ray tracing is actively initialized and enabled.
+pub(crate) fn is_active() -> bool {
+    !off() && made().is_some()
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;

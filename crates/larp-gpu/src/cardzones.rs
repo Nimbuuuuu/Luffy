@@ -119,6 +119,7 @@ fn times_init(on: &OnceLock<bool>) -> bool {
     *on.get_or_init(|| {
         std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0")
             || crate::validator::gpu_passes_enabled()
+            || crate::inspector::gpu_passes_enabled()
     })
 }
 
@@ -948,7 +949,7 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    if crate::validator::enabled() {
+    if crate::validator::enabled() || crate::inspector::enabled() {
         let mut rt_ms = 0.0f64;
         let top: Vec<(String, &'static str, f64, f64, f64, bool)> = all
             .iter()
@@ -969,6 +970,7 @@ pub(crate) fn report() {
             .map(|(n, q, m, s, l, r)| (n.as_str(), *q, *m, *s, *l, *r))
             .collect();
         crate::validator::emit_gpu_pass_summary(frames, queues[0].0, queues[1].0, rt_ms, &top_refs);
+        crate::inspector::update_gpu_passes(frames, queues[0].0, queues[1].0, rt_ms, &top_refs);
     }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();

@@ -2168,6 +2168,27 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         }
         let description = String::from_utf16_lossy(&desc.Description);
         let name = description.trim_end_matches('\0');
+        let umd_ver = selected
+            .CheckInterfaceSupport(&IDXGIDevice::IID)
+            .ok()
+            .map(|v| {
+                let u = v as u64;
+                format!(
+                    "{}.{}.{}.{}",
+                    (u >> 48) & 0xffff,
+                    (u >> 32) & 0xffff,
+                    (u >> 16) & 0xffff,
+                    u & 0xffff
+                )
+            })
+            .unwrap_or_default();
+        crate::inspector::set_gpu_info(
+            name,
+            desc.VendorId,
+            desc.DeviceId,
+            (desc.DedicatedVideoMemory as u64) >> 20,
+            &umd_ver,
+        );
         let shadow_od = crate::shader_replace::needs_shadow_od(desc.VendorId, on_wine(), name, || {
             selected.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
         });
@@ -15005,7 +15026,8 @@ impl Meter {
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
         let val_on = crate::validator::enabled();
-        let [copies, back] = if thresh != 0 || val_on {
+        let insp_on = crate::inspector::enabled();
+        let [copies, back] = if thresh != 0 || val_on || insp_on {
             [
                 self.prep_copies.sample(PREPARING.each_ref().map(|v| v.load(Ordering::Relaxed))),
                 self.back_copies.sample(COPY_BACK.each_ref().map(|v| v.load(Ordering::Relaxed))),
@@ -15016,7 +15038,7 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
-            if val_on {
+            if val_on || insp_on {
                 let startup_active = crate::pipeline::startup_active();
                 let making_now = crate::pipeline::making();
                 let (menu_locked, block_locked, vehicle) = crate::framewarp::state_flags();
@@ -15035,34 +15057,68 @@ impl Meter {
                 } else {
                     "world_gameplay"
                 };
-                if self.last_validator_state != state {
+                if val_on && self.last_validator_state != state {
                     self.last_validator_state = state;
                     crate::validator::emit_state_marker(state, "runtime_auto");
                 }
                 let us_to_ms = |u: u64| u as f64 / 1e3;
-                crate::validator::emit_frame_sample(&crate::validator::FrameSampleData {
-                    dt_ms: f64::from(dt_us) / 1e3,
-                    present_ms: us_to_ms(h_us[HITCH_PRESENT]),
-                    dlssfg_ms: us_to_ms(h_us[HITCH_DLSSFG]),
-                    prep_ms: us_to_ms(h_us[HITCH_PREP]),
-                    pre_prep_ms: us_to_ms(h_us[HITCH_PRE_PREP]),
-                    gpu_wait_ms: us_to_ms(h_us[HITCH_GPU_WAIT]),
-                    thin_wait_ms: us_to_ms(h_us[HITCH_THIN_WAIT]),
-                    reflex_ms: us_to_ms(h_us[HITCH_REFLEX]),
-                    frame_wait_ms: us_to_ms(h_us[HITCH_FRAME_WAIT]),
-                    heapfeed_ms: us_to_ms(h_us[HITCH_HEAPFEED]),
-                    pso_wait_ms: us_to_ms(h_us[HITCH_PSO_WAIT]),
-                    copies_ms: us_to_ms(copies[0]),
-                    copyback_ms: us_to_ms(back[0]),
-                    draws: frame_draws,
-                    making: making_now,
-                    startup_active,
-                    menu_locked,
-                    block_locked,
-                    vehicle,
-                    fg_each: crate::dlssfg::generated_each(),
-                    state,
-                });
+                let dt_ms = f64::from(dt_us) / 1e3;
+                let prep_ms = us_to_ms(h_us[HITCH_PREP]);
+                let pre_prep_ms = us_to_ms(h_us[HITCH_PRE_PREP]);
+                let present_ms = us_to_ms(h_us[HITCH_PRESENT]);
+                let gpu_wait_ms = us_to_ms(h_us[HITCH_GPU_WAIT]);
+                let thin_wait_ms = us_to_ms(h_us[HITCH_THIN_WAIT]);
+                let pso_wait_ms = us_to_ms(h_us[HITCH_PSO_WAIT]);
+                let reflex_ms = us_to_ms(h_us[HITCH_REFLEX]);
+                let frame_wait_ms = us_to_ms(h_us[HITCH_FRAME_WAIT]);
+                let heapfeed_ms = us_to_ms(h_us[HITCH_HEAPFEED]);
+                let copies_ms = us_to_ms(copies[0]);
+                let fg_each = crate::dlssfg::generated_each();
+                if val_on {
+                    crate::validator::emit_frame_sample(&crate::validator::FrameSampleData {
+                        dt_ms,
+                        present_ms,
+                        dlssfg_ms: us_to_ms(h_us[HITCH_DLSSFG]),
+                        prep_ms,
+                        pre_prep_ms,
+                        gpu_wait_ms,
+                        thin_wait_ms,
+                        reflex_ms,
+                        frame_wait_ms,
+                        heapfeed_ms,
+                        pso_wait_ms,
+                        copies_ms,
+                        copyback_ms: us_to_ms(back[0]),
+                        draws: frame_draws,
+                        making: making_now,
+                        startup_active,
+                        menu_locked,
+                        block_locked,
+                        vehicle,
+                        fg_each,
+                        state,
+                    });
+                }
+                if insp_on {
+                    let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+                    let out_res = [(packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32];
+                    crate::inspector::record_frame(
+                        dt_ms,
+                        prep_ms + pre_prep_ms,
+                        gpu_wait_ms,
+                        present_ms,
+                        thin_wait_ms,
+                        pso_wait_ms,
+                        reflex_ms,
+                        frame_wait_ms,
+                        heapfeed_ms,
+                        copies_ms,
+                        frame_draws,
+                        fg_each,
+                        state,
+                        out_res,
+                    );
+                }
             }
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
@@ -15579,7 +15635,8 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let insp_snap = crate::inspector::screenshot_pending();
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || insp_snap;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
@@ -15678,7 +15735,7 @@ impl Host {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let capture = (crate::capture::wanted(frame) || insp_snap)
                 .then(|| {
                     if drawn && !crate::capture::scene_only() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -15738,7 +15795,14 @@ impl Host {
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                if crate::capture::wanted(frame) {
+                    crate::capture::save_read_back(frame, &buffer, &footprint);
+                }
+                if insp_snap
+                    && let Some(dir) = crate::inspector::take_screenshot_target()
+                {
+                    crate::inspector::save_screenshot_read_back(&dir, &buffer, &footprint);
+                }
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");

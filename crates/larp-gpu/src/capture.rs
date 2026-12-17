@@ -279,7 +279,29 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
 /// 8th frame saved: a run's profile).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let step = if full_res() { 1usize } else { 2usize };
+    write_png_rgb_async(
+        folder.join(format!("{name}.png")),
+        full_res(),
+        width,
+        height,
+        pitch,
+        bgra,
+        rows,
+    );
+}
+
+/// Encodes an 8-bit RGBA/BGRA image to RGB PNG (half-size unless `full`)
+/// on a background thread so present submission is not stalled by zlib compression.
+pub(crate) fn write_png_rgb_async(
+    path: PathBuf,
+    full: bool,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &[u8],
+) {
+    let step = if full { 1usize } else { 2usize };
     let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
     // Filter byte 0 per row, then RGB of every `step`-th pixel of every `step`-th row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
@@ -295,7 +317,11 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
-    let path = folder.join(format!("{name}.png"));
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let write = move || {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut header = Vec::new();
@@ -429,13 +455,36 @@ pub(crate) fn save_read_back(
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    let Some(folder) = folder() else { return };
+    let _ = write_png_from_read_back(
+        folder.join(format!("frame-{frame}.png")),
+        full_res(),
+        buffer,
+        footprint,
+    );
+}
+
+/// Writes a read-back frame texture directly to `path` as an RGB PNG
+/// (supporting 8-bit RGBA/BGRA and R10G10B10A2_UNORM swap chains).
+pub(crate) fn write_png_from_read_back(
+    path: PathBuf,
+    full: bool,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> bool {
     let f = footprint.Footprint;
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+    enum PixelLayout {
+        Rgba8,
+        Bgra8,
+        Rgb10A2,
+    }
+    let layout = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => PixelLayout::Rgba8,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => PixelLayout::Bgra8,
+        DXGI_FORMAT_R10G10B10A2_UNORM => PixelLayout::Rgb10A2,
         other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
-            return;
+            tracing::warn!(format = other.0, "capture: picture not saved; unsupported swapchain format");
+            return false;
         }
     };
     let mut data = std::ptr::null_mut();
@@ -443,13 +492,36 @@ pub(crate) fn save_read_back(
     // mapping spans the footprint's rows.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
+            return false;
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        match layout {
+            PixelLayout::Rgba8 => {
+                write_png_rgb_async(path, full, f.Width, f.Height, f.RowPitch as usize, false, rows);
+            }
+            PixelLayout::Bgra8 => {
+                write_png_rgb_async(path, full, f.Width, f.Height, f.RowPitch as usize, true, rows);
+            }
+            PixelLayout::Rgb10A2 => {
+                let mut conv = vec![0u8; (f.Width as usize * 4) * f.Height as usize];
+                for y in 0..f.Height as usize {
+                    let src_row = &rows[y * f.RowPitch as usize..];
+                    let dst_row = &mut conv[y * f.Width as usize * 4..];
+                    for x in 0..f.Width as usize {
+                        let word = u32::from_le_bytes(src_row[x * 4..x * 4 + 4].try_into().unwrap_or([0; 4]));
+                        dst_row[x * 4] = ((word & 0x3FF) >> 2) as u8;
+                        dst_row[x * 4 + 1] = (((word >> 10) & 0x3FF) >> 2) as u8;
+                        dst_row[x * 4 + 2] = (((word >> 20) & 0x3FF) >> 2) as u8;
+                        dst_row[x * 4 + 3] = 255;
+                    }
+                }
+                write_png_rgb_async(path, full, f.Width, f.Height, f.Width as usize * 4, false, &conv);
+            }
+        }
         buffer.Unmap(0, None);
     }
+    true
 }
 
 #[cfg(feature = "diagnostics")]
