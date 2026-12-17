@@ -77,9 +77,9 @@ static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
-    name = "vodka",
+    name = "luffy",
     version,
-    about = "VODKA — Run an Xbox Series title natively on Windows"
+    about = "Luffy Core — Windows x64 + NVIDIA RTX Direct3D 12/DXR compatibility runtime"
 )]
 struct Cli {
     #[command(subcommand)]
