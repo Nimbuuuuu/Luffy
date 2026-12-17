@@ -997,7 +997,7 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
         // plain layout: swizzle mode (byte 8) 0 and flags byte 0xC without
         // 0x10, which would force a tiled mode (`tex_desc_to_d3d_desc`).
         let resource = texture.add(0x20).cast::<usize>().read_unaligned();
-        if crate::copyback::card_written(resource) {
+        if let Some(source) = crate::copyback::item_source(resource) {
             let mut block = [0u64; 4];
             let b = block.as_mut_ptr().cast::<u8>();
             std::ptr::copy_nonoverlapping(item.add(8).cast_const(), b, 14);
@@ -1008,7 +1008,7 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             b.add(0x1C).write(item.add(0x48).read());
             let layout = getter(b);
             set_getter(item, layout);
-            return crate::copyback::item_block(item as usize, resource, layout);
+            return crate::copyback::item_block(item as usize, source, layout);
         }
         // The getter's block: the texture's descriptor (its first 14
         // bytes), the memory flags' low two bits, the item's mip (eight

@@ -369,14 +369,14 @@ extern "system" fn free_copy_dest(item: u64) -> u64 {
 /// Whether an item of a card-written texture was said.
 static ITEM_SAID: AtomicBool = AtomicBool::new(false);
 
-/// For `hooks.rs` `readback_dest`: whether the item's texture (its
-/// resource object) is one the card writes, which gets a block.
-pub(crate) fn card_written(resource: usize) -> bool {
-    buffers::card_written(resource)
+/// For `hooks.rs` `readback_dest`: resolves the GPU writer backing an item's
+/// texture (direct or alias-pool) when it should receive a host readback block.
+pub(crate) fn item_source(resource: usize) -> Option<buffers::ItemSource> {
+    buffers::item_source(resource)
 }
 
 /// For `hooks.rs` `readback_dest`: an item over a texture the card writes
-/// (its resource object `resource`), the title's `layout` object (the
+/// (its resolved `source`), the title's `layout` object (the
 /// getter) made for the item's description in the plain layout. Its block
 /// (`buffers::item_block`) of the item's level at the item's row pitch
 /// (+0x58), as large as the layout says the item is (layout vt+56, what
@@ -389,7 +389,7 @@ pub(crate) fn card_written(resource: usize) -> bool {
 /// # Safety
 /// `item` is the title's readback item in its making, `layout` the
 /// getter just made for it.
-pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> u64 {
+pub(crate) unsafe fn item_block(item: usize, source: buffers::ItemSource, layout: usize) -> u64 {
     if layout == 0 {
         stop("no block for a readback item of a texture the card writes", "the title made no layout for its description");
     }
@@ -414,7 +414,7 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
         let slice = get::<u32>(item + 0x44);
         let rows = u64::from(get::<u32>(item + 0x24));
         let want = layout_size.max(rows) as u32;
-        let block = match buffers::item_block(resource, level, slice, pitch, want) {
+        let block = match buffers::item_block(source, level, slice, pitch, want) {
             Ok(block) => block as u64,
             Err(why) => stop("no block for a readback item of a texture the card writes", why),
         };

@@ -50,7 +50,11 @@ use crate::host::{Host, HostList, SubmissionTail};
 use crate::resource::HostTexture;
 
 pub mod buffers;
+pub(crate) mod item;
 pub(crate) mod readbacks;
+pub(crate) mod source;
+
+pub use item::with_item_read;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -67,8 +71,12 @@ pub(crate) fn writes(state: u32) -> bool {
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// sent in that frame, or a per-item block copy whose completion wakes
+/// synchronous CPU detile readers (`ran`).
+pub(crate) enum Back {
+    Texture(Arc<buffers::Kept>, u64),
+    Item(item::Pending),
+}
 
 // ----- Counts -----
 
@@ -272,15 +280,18 @@ pub(crate) fn behind<'a>(
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back::Texture(k, frame)).collect());
     }
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`) or marked ready for synchronous item reads.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+    for back in backs {
+        match back {
+            Back::Texture(k, sent) => buffers::ran(&k, sent),
+            Back::Item(pending) => pending.complete(),
+        }
     }
 }
 

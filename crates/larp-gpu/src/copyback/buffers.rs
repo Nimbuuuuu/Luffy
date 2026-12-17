@@ -200,7 +200,8 @@ pub(crate) struct Kept {
 /// An item's block.
 struct ItemBlock {
     block: Block,
-    resource: usize,
+    visibility: Option<Arc<super::item::Visibility>>,
+    source: super::source::Source,
     subresource: u32,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The footprint's rows (of blocks, for a block format).
@@ -534,28 +535,40 @@ pub(super) fn ran(k: &Kept, frame: u64) {
 /// resolve, and has a host copy. Any other (the title's loaded and mip
 /// textures, at handles, which the layer's replacements of rows 32 and 35
 /// give their images; the title's own fallback textures) is the title's.
-pub fn card_written(resource: usize) -> bool {
-    let this = resource as crate::object::This;
-    if !crate::resource::is_resource(this) {
-        return false;
-    }
-    let Some((_, desc)) = crate::resource::texture_memory(this) else {
-        return false;
-    };
-    const DEPTH: u32 = 0x2;
-    desc.flags() & DEPTH == 0
-        && desc.samples() <= 1
-        && (!crate::resource::title_fills(this) || crate::resource::host_wrote(this))
-        && crate::resource::host_copy(this).is_some()
+/// Resolved GPU copy source and host texture for an item readback.
+pub struct ItemSource {
+    source: super::source::Source,
+    copy: Arc<HostTexture>,
 }
 
-/// A block for an item over card-written texture `resource`
-/// ([`card_written`]) of the title's level `level` and slice `slice`,
-/// rows at the item's pitch `pitch`, at least `size` bytes: its address.
-/// `Err` says why there is none.
-pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
+/// Resolves the card-written host texture backing readback texture `resource`
+/// (either directly or through an alias-pool writer).
+pub fn item_source(resource: usize) -> Option<ItemSource> {
     let this = resource as crate::object::This;
-    let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
+    if !crate::resource::is_resource(this) {
+        return None;
+    }
+    let (_, desc) = crate::resource::texture_memory(this)?;
+    const DEPTH: u32 = 0x2;
+    if desc.flags() & DEPTH == 0
+        && desc.samples() <= 1
+        && let Some((source, copy)) = super::source::Source::for_item(this)
+    {
+        return Some(ItemSource { source, copy });
+    }
+    None
+}
+
+/// Whether texture `resource` is one the card writes (directly or via alias).
+pub fn card_written(resource: usize) -> bool {
+    item_source(resource).is_some()
+}
+
+/// A block for an item over card-written texture `item` ([`item_source`]) of
+/// the title's level `level` and slice `slice`, rows at the item's pitch
+/// `pitch`, at least `size` bytes: its address. `Err` says why there is none.
+pub fn item_block(item: ItemSource, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
+    let ItemSource { source, copy } = item;
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
@@ -564,9 +577,19 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
         if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { level } else { level + slice * mips };
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
+    let mut row_bytes = 0u64;
     // SAFETY: outputs for one subresource.
     unsafe {
-        host.device.GetCopyableFootprints(&d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, None)
+        host.device.GetCopyableFootprints(
+            &d,
+            subresource,
+            1,
+            0,
+            Some(&raw mut footprint),
+            Some(&raw mut rows),
+            Some(&raw mut row_bytes),
+            None,
+        )
     };
     if footprint.Footprint.RowPitch == 0 || rows == 0 {
         return Err("no copyable footprint of the item's level");
@@ -585,7 +608,8 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     add(MADE_BY + Case::Item as usize, 1);
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
-    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
+    let visibility = super::item::Visibility::new(&block.buffer, footprint.Footprint, rows, row_bytes);
+    kept_mut().items.insert(data, ItemBlock { block, visibility, source, subresource, footprint, rows });
     Ok(data)
 }
 
@@ -594,20 +618,34 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
 /// level into the block, recorded there (`crate::list::copy_into_block`).
 /// False if `block` is no block of ours.
 pub fn item_copy(list: usize, block: usize) -> bool {
-    let found =
-        kept().items.get(&block).map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint, b.rows));
-    let Some((buffer, resource, subresource, footprint, rows)) = found else {
+    let found = kept().items.get(&block).map(|b| {
+        (b.block.buffer.clone(), b.source.clone(), b.subresource, b.footprint, b.rows, b.visibility.clone())
+    });
+    let Some((buffer, source, subresource, footprint, rows, visibility)) = found else {
         return false;
     };
-    if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
+    if crate::list::copy_into_block(
+        list as crate::object::This,
+        &source,
+        subresource,
+        &buffer,
+        footprint,
+        visibility.map(|v| v.record()),
+    ) {
         add(ITEM_COPIES, 1);
         add(COPIES_BY + Case::Item as usize, 1);
         add(COPY_BYTES_BY + Case::Item as usize, u64::from(footprint.Footprint.RowPitch) * u64::from(rows));
     } else {
         add(ITEM_NOT_COPIED, 1);
-        once!(resource, "a readback item's copy into its block was not recorded");
+        once!(subresource, "a readback item's copy into its block was not recorded");
     }
     true
+}
+
+pub(super) fn item_visibility(data: usize) -> Option<(Arc<super::item::Visibility>, u64)> {
+    let items = kept();
+    let item = items.items.get(&data)?;
+    Some((item.visibility.clone()?, item.block.size))
 }
 
 /// The title frees an item's copy destination `block`: the block goes

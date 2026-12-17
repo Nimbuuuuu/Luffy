@@ -425,6 +425,7 @@ extern "system" fn copy_from(
     if tiled.is_null() || linear.is_null() {
         return E_INVALIDARG;
     }
+    let tiled_ptr = tiled as usize;
     let offset = c.texture.planes[plane as usize].offset as usize;
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
@@ -433,9 +434,13 @@ extern "system" fn copy_from(
             std::slice::from_raw_parts_mut(linear, a.linear),
         )
     };
-    let r = a
-        .layout
-        .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
+    let Some(r) = crate::copyback::with_item_read(tiled_ptr, a.tiled, || {
+        a.layout
+            .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize)
+    }) else {
+        tracing::warn!(desc = ?c.desc, subresource, "texture computer: readback item copy was not ready before detile");
+        return E_FAIL;
+    };
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "texture computer: copy out of a texture failed");
     }

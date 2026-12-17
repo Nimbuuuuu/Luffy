@@ -233,7 +233,7 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     state().get_or_insert_with(State::default).members.insert(address, Member { object, placement, end, desc, casts });
 }
 
-/// `object` at `address` ended.
+/// Whether `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
@@ -322,6 +322,118 @@ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
 fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count, a.SampleDesc.Quality, a.Flags)
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
+}
+
+/// Alias-pool writer lookup for readback items (`crate::copyback::source`).
+pub(crate) mod readback {
+    use std::collections::BTreeMap;
+
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+
+    use super::{Member, PAGE, same};
+    use crate::regions;
+
+    type Mapping = (usize, [usize; 2]);
+
+    pub(crate) fn writer(reader: usize, address: usize) -> Option<usize> {
+        let range = regions::pool_range_of(address)?;
+        let placement = regions::pool_placements();
+        let pages = regions::pool_pages(range.0, range.1)?;
+        let found = {
+            let state = super::state();
+            find(&state.as_ref()?.members, range, &pages, reader, address)?
+        };
+        if placement != regions::pool_placements() {
+            return None;
+        }
+        Some(found)
+    }
+
+    fn covered(pages: &[Mapping], address: usize, end: usize) -> Option<&[Mapping]> {
+        let start = address & !(PAGE - 1);
+        let count = end.checked_sub(start)?.div_ceil(PAGE);
+        let first = pages.partition_point(|p| p.0 < start);
+        let span = pages.get(first..first + count)?;
+        (end > address
+            && span
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p.0 == start + i * PAGE))
+        .then_some(span)
+    }
+
+    fn single_level_layer(d: &D3D12_RESOURCE_DESC) -> bool {
+        let depth_or_layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { d.DepthOrArraySize.max(1) };
+        d.MipLevels.max(1) == 1 && depth_or_layers == 1
+    }
+
+    fn reads_written_first(x: &D3D12_RESOURCE_DESC, y: &D3D12_RESOURCE_DESC) -> bool {
+        if x.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            || y.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            || same(x, y)
+        {
+            return false;
+        }
+        let shape = |d: &D3D12_RESOURCE_DESC| (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels);
+        if shape(x) != shape(y) || x.SampleDesc.Count > 1 || y.SampleDesc.Count > 1 {
+            return false;
+        }
+        if !single_level_layer(x) {
+            return false;
+        }
+        let depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0;
+        if (x.Flags.0 | y.Flags.0) & depth != 0 {
+            return false;
+        }
+        let written_flags = (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0;
+        if (x.Flags.0 & written_flags) == 0 || (y.Flags.0 & written_flags) != 0 {
+            return false;
+        }
+        crate::resource::element(x.Format.0 as u32)
+            .is_some_and(|e| e.1 == 1 && Some(e) == crate::resource::element(y.Format.0 as u32))
+    }
+
+    fn find(
+        members: &BTreeMap<usize, Member>,
+        range: (usize, usize),
+        pages: &[Mapping],
+        reader: usize,
+        address: usize,
+    ) -> Option<usize> {
+        let view = members
+            .get(&address)
+            .filter(|m| m.object == reader && m.end <= range.1)?;
+        let read = covered(pages, address, view.end)?;
+        let to_start = (read[0].1, address % PAGE);
+        let mut found = None;
+        for (&at, candidate) in members.range(range.0..range.1) {
+            if at == address
+                || candidate.end > range.1
+                || candidate.end.checked_sub(at) != Some(view.end - address)
+            {
+                continue;
+            }
+            let Some(written) = covered(pages, at, candidate.end) else {
+                continue;
+            };
+            if (written[0].1, at % PAGE) != to_start {
+                continue;
+            }
+            if !reads_written_first(&candidate.desc, &view.desc)
+                || !read.iter().map(|p| p.1).eq(written.iter().map(|p| p.1))
+            {
+                continue;
+            }
+            if found.replace(candidate.object).is_some() {
+                return None;
+            }
+        }
+        found
+    }
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {

@@ -1318,6 +1318,32 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Global `[ACCESS_COMMON; 2]` barriers bracketing a readback copy out of a
+/// `COMMON`-compatible layout so prior GPU writes flush cleanly before
+/// `CopyTextureRegion` without invalidating copy caches (`LARP_READBACK_COMMON_ORDER`).
+pub(crate) fn readback_order(layout: u32) -> Option<[Global; 2]> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var_os("LARP_READBACK_COMMON_ORDER")
+            .and_then(|v| v.into_string().ok())
+            .is_none_or(|v| !matches!(v.trim(), "0" | "off"))
+    });
+    if !enabled || !holds(layout, ACCESS_COPY_SOURCE) || !holds(layout, ACCESS_COPY_DEST) {
+        return None;
+    }
+    Some([
+        Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON; 2] },
+        Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COMMON; 2] },
+    ])
+}
+
+/// Records a single global barrier on `list`.
+pub(crate) fn record_global(list: &HostList, global: Global) {
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    record(&list.list7, &[global], &[]);
+}
+
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {
