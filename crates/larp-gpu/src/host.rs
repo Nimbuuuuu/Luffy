@@ -1706,6 +1706,10 @@ pub(crate) fn background_thread(ecores_only: bool) {
     }
 }
 
+pub(crate) fn has_background_thread_placement() -> bool {
+    ON_BACKGROUND_THREAD.get().is_some()
+}
+
 /// Opts the current thread out of Windows 11 EcoQoS execution-speed throttling.
 pub(crate) fn disable_thread_power_throttling() {
     // SAFETY: plain call on our own thread; `state` outlives the call.
@@ -2488,6 +2492,7 @@ pub(crate) struct HostList {
     /// recorded since the list opened. Empty / state-only lists are skipped
     /// at `ExecuteCommandLists` (`Host::submit`).
     gpu_work: std::sync::atomic::AtomicU8,
+    gpu_ops: std::sync::atomic::AtomicU32,
     /// What the last depth copy made equal when `gpu_work` is
     /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
     synced_twin: Mutex<Option<TwinSync>>,
@@ -7620,6 +7625,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
+                gpu_ops: std::sync::atomic::AtomicU32::new(0),
                 synced_twin: Mutex::new(None),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
@@ -12177,6 +12183,7 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
+        self.gpu_ops.store(0, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -12262,7 +12269,13 @@ impl HostList {
     /// this host list since it opened.
     #[inline(always)]
     pub(crate) fn note_gpu_work(&self) {
+        self.gpu_ops.fetch_add(1, Ordering::Relaxed);
         self.note_gpu_commands(|| false);
+    }
+
+    #[inline(always)]
+    pub(crate) fn gpu_ops(&self) -> u32 {
+        self.gpu_ops.load(Ordering::Relaxed)
     }
 
     /// Only known read-only work can retain a synchronized depth region.

@@ -923,15 +923,33 @@ fn threads() -> usize {
     (cpus / 2).clamp(2, 8)
 }
 
+fn choose_fast_cores(env: Option<&str>, effective_frame_threads: usize, total_cpus: usize, bg_ecores: bool) -> bool {
+    match env.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "fast" | "pcores" | "on" | "true") => true,
+        Some("0" | "all" | "off" | "false" | "no") => false,
+        _ => bg_ecores && effective_frame_threads < total_cpus && effective_frame_threads >= 10,
+    }
+}
+
+fn choose_largest_first(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no" | "fifo")
+    )
+}
+
 fn start() {
     let n = threads();
     let boost_prio = !matches!(
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
     );
-    let fast_cores = matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let fast_cores = choose_fast_cores(
+        std::env::var("LARP_THIN_CORES").ok().as_deref(),
+        crate::host::effective_frame_threads(),
+        cpus,
+        crate::host::has_background_thread_placement(),
     );
     for i in 0..n {
         let worker = move || {
@@ -1029,12 +1047,7 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 fn largest_first() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "true")
-        )
-    })
+    *ENABLED.get_or_init(|| choose_largest_first(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref()))
 }
 
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
@@ -2035,6 +2048,24 @@ mod scheduler_tests {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
         r
+    }
+
+    #[test]
+    fn hybrid_pcore_and_largest_first_policies_respect_overrides() {
+        // Hybrid CPU with >=10 P-core threads and active E-core offload selects P-cores by default.
+        assert!(choose_fast_cores(None, 16, 24, true));
+        assert!(choose_fast_cores(Some("auto"), 12, 20, true));
+        // Tight P-core budget (<10 threads) or uniform CPU stays on all cores unless forced.
+        assert!(!choose_fast_cores(None, 8, 16, true));
+        assert!(!choose_fast_cores(None, 16, 16, false));
+        // Explicit overrides win in both directions.
+        assert!(!choose_fast_cores(Some("all"), 16, 24, true));
+        assert!(choose_fast_cores(Some("pcores"), 8, 16, false));
+
+        // Largest-first is enabled by default and allows opt-out.
+        assert!(choose_largest_first(None));
+        assert!(!choose_largest_first(Some("0")));
+        assert!(!choose_largest_first(Some("fifo")));
     }
 
     #[test]

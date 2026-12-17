@@ -173,17 +173,26 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
+#[inline]
+fn host_gpu_work_weight(gpu_ops: u32, textures: usize, uploads: usize) -> u64 {
+    u64::from(gpu_ops >> 4) + ((textures + uploads) as u64 >> 2)
+}
+
 /// The summary of `hosts` (one title list's host lists). With `line` (the
 /// flights' writes in the air, joined, and by copy), what planning may take
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
+///
+/// The step weights also count GPU draw/dispatch/resource prep work so heavy
+/// gameplay frames split across GPU submissions even when shadow copies are
+/// mostly resident and clean.
 fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
     use super::Step;
     let mut s = Summary::default();
     for h in hosts {
         let d = h.deferred();
-        s.weight += 1;
+        s.weight += 1 + host_gpu_work_weight(h.gpu_ops(), d.textures.len(), d.uploads.len());
         for step in &d.copies {
             s.weight += 1;
             match step {
@@ -308,7 +317,7 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
     for &l in lists {
         for h in crate::list::host_lists_of(l) {
             let d = h.deferred();
-            total += 1 + d.copies.len() as u64;
+            total += 1 + d.copies.len() as u64 + host_gpu_work_weight(h.gpu_ops(), d.textures.len(), d.uploads.len());
             if total >= threshold {
                 return total;
             }
@@ -751,6 +760,15 @@ mod tests {
         }
         let read = Summary { reads: vec![(1, 35, 45, K_REFRESH), (0, 40, 50, K_HOST)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[read]), None);
+    }
+
+    #[test]
+    fn gpu_draw_and_resource_work_contributes_to_split_weight() {
+        // Tiny setup/UI lists remain below threshold so small submits are not fragmented.
+        assert!(host_gpu_work_weight(16, 4, 0) < 64);
+        // Heavy open-world batch (~4k draws across bound textures) crosses 256 weight
+        // even with zero shadow copy bytes, enabling early GPU overlap.
+        assert!(host_gpu_work_weight(4_200, 120, 16) >= 256);
     }
 }
 
