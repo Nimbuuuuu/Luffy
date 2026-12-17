@@ -112,17 +112,19 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// Resets an allocator no lease and no thread holds on the off-submit retire
+/// worker (`crate::retire`) and returns it to the free pool for reuse.
 fn free(pooled: Arc<Pooled>) {
-    // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
-        crate::host::fail(format_args!("a command allocator did not reset ({e})"));
-    }
-    COUNTS[RESET].fetch_add(1, Relaxed);
-    let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    crate::retire::post(move || {
+        // SAFETY: every list recorded from it since its reset gave its lease
+        // back: none is recording, and none the card may still run.
+        if let Err(e) = unsafe { pooled.allocator.Reset() } {
+            crate::host::fail(format_args!("a command allocator did not reset ({e})"));
+        }
+        COUNTS[RESET].fetch_add(1, Relaxed);
+        let kind = pooled.kind;
+        FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    });
 }
 
 /// A thread's allocators for the frame, by kind.

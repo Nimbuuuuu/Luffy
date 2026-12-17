@@ -1091,7 +1091,8 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
-/// Drops what waited for submissions up to `finished`.
+/// Drops what waited for submissions up to `finished`, offloading the
+/// cascading COM/buffer drops onto `crate::retire`.
 fn bury(finished: u64) {
     sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
@@ -1105,7 +1106,22 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    drop_retired(done.into_iter().map(|(_, object)| object));
+    if done.is_empty() {
+        return;
+    }
+    invalidate_target_views();
+    crate::retire::post(move || {
+        release_retired(done.into_iter().map(|(_, object)| object));
+    });
+}
+
+/// Releases retired objects without re-invalidating target views (already done at retire/bury).
+fn release_retired(objects: impl IntoIterator<Item = Retired>) {
+    if crate::renderopt::release_held() {
+        crate::renderopt::reap(objects.into_iter().filter_map(|object| object.0.downcast::<ID3D12Resource>().ok().map(|r| *r)));
+    } else {
+        objects.into_iter().for_each(drop);
+    }
 }
 
 /// Called after the submission tags for these objects have completed.
@@ -1115,11 +1131,7 @@ fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
         return;
     }
     invalidate_target_views();
-    if crate::renderopt::release_held() {
-        crate::renderopt::reap(objects.filter_map(|object| object.0.downcast::<ID3D12Resource>().ok().map(|r| *r)));
-    } else {
-        objects.for_each(drop);
-    }
+    release_retired(objects);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -5559,30 +5571,79 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
     std::sync::RwLock::new((Vec::new(), Vec::new()));
 
-/// Lock-free seqlock bounding box over `IN_AIR` (`[min, max)` covering every
-/// range in `written` and `by_copy`; `min >= max` when empty). Recording
-/// threads test disjointness with pure read-only loads instead of contending
-/// on `IN_AIR`'s `RwLock` atomic counter across cores; concurrent updates fall
-/// back cleanly to `IN_AIR.read()`.
+/// Lock-free seqlock bounding box and 32-entry published range snapshot over
+/// `IN_AIR` (adapted from Kelvaroq `host/flights/published.rs`, GPL-3.0-or-later).
+/// Recording threads test disjointness and exact interval non-overlap for up to
+/// `PUBLISHED_CAP` in-flight ranges using read-only atomic loads instead of
+/// contending on `IN_AIR.read()` across cores; concurrent updates or >32 ranges
+/// fall back cleanly to `IN_AIR.read()`.
+const PUBLISHED_CAP: usize = 32;
+const PUBLISHED_OVERFLOW: usize = usize::MAX;
+
 static IN_AIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static IN_AIR_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 static IN_AIR_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PUBLISHED_WRITTEN_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PUBLISHED_W_FROM: [std::sync::atomic::AtomicUsize; PUBLISHED_CAP] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; PUBLISHED_CAP];
+static PUBLISHED_W_TO: [std::sync::atomic::AtomicUsize; PUBLISHED_CAP] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; PUBLISHED_CAP];
+static PUBLISHED_COPY_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PUBLISHED_C_OWNER: [std::sync::atomic::AtomicUsize; PUBLISHED_CAP] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; PUBLISHED_CAP];
+static PUBLISHED_C_FROM: [std::sync::atomic::AtomicUsize; PUBLISHED_CAP] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; PUBLISHED_CAP];
+static PUBLISHED_C_TO: [std::sync::atomic::AtomicUsize; PUBLISHED_CAP] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; PUBLISHED_CAP];
+
+/// Runs `check(min, max)` lock-free while `IN_AIR_SEQ` stays even and unchanged.
+#[inline]
+fn with_published_seq<T>(check: impl FnOnce(usize, usize) -> Option<T>) -> Option<T> {
+    let s1 = IN_AIR_SEQ.load(Ordering::Acquire);
+    if (s1 & 1) != 0 {
+        return None;
+    }
+    let min = IN_AIR_MIN.load(Ordering::Relaxed);
+    let max = IN_AIR_MAX.load(Ordering::Relaxed);
+    let out = check(min, max);
+    std::sync::atomic::fence(Ordering::Acquire);
+    (IN_AIR_SEQ.load(Ordering::Acquire) == s1).then_some(out).flatten()
+}
 
 #[inline]
-fn in_air_disjoint(from: usize, to: usize) -> bool {
-    let s1 = IN_AIR_SEQ.load(Ordering::Acquire);
-    if s1 & 1 != 0 {
-        return false;
-    }
-    let min = IN_AIR_MIN.load(Ordering::Acquire);
-    let max = IN_AIR_MAX.load(Ordering::Acquire);
-    // Pairs with `fence(Release)` after the writer's odd `IN_AIR_SEQ` store so
-    // the bounds loads cannot sink past the sequence re-check on weak models.
-    std::sync::atomic::fence(Ordering::Acquire);
-    if IN_AIR_SEQ.load(Ordering::Acquire) != s1 {
-        return false;
-    }
-    min >= max || to <= min || from >= max
+fn try_published_written(from: usize, to: usize) -> Option<bool> {
+    with_published_seq(|min, max| {
+        if min >= max || to <= min || from >= max {
+            return Some(false);
+        }
+        let len = PUBLISHED_WRITTEN_LEN.load(Ordering::Relaxed);
+        if len > PUBLISHED_CAP {
+            return None;
+        }
+        Some((0..len).any(|i| {
+            let a = PUBLISHED_W_FROM[i].load(Ordering::Relaxed);
+            let b = PUBLISHED_W_TO[i].load(Ordering::Relaxed);
+            a < to && from < b
+        }))
+    })
+}
+
+#[inline]
+fn try_published_write_only(owner: usize, from: usize, to: usize) -> Option<bool> {
+    with_published_seq(|min, max| {
+        if min >= max || to <= min || from >= max {
+            return Some(true);
+        }
+        let len = PUBLISHED_COPY_LEN.load(Ordering::Relaxed);
+        if len > PUBLISHED_CAP {
+            return None;
+        }
+        Some((0..len).all(|i| {
+            let a = PUBLISHED_C_FROM[i].load(Ordering::Relaxed);
+            let b = PUBLISHED_C_TO[i].load(Ordering::Relaxed);
+            !(a < to && from < b && PUBLISHED_C_OWNER[i].load(Ordering::Relaxed) != owner)
+        }))
+    })
 }
 
 /// The line's `written` and `by_copy` are these now.
@@ -5611,16 +5672,44 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
     now.1.extend_from_slice(by_copy);
     IN_AIR_MIN.store(min, Ordering::Relaxed);
     IN_AIR_MAX.store(max, Ordering::Relaxed);
+    if written.len() <= PUBLISHED_CAP {
+        for (i, &(a, b)) in written.iter().enumerate() {
+            PUBLISHED_W_FROM[i].store(a, Ordering::Relaxed);
+            PUBLISHED_W_TO[i].store(b, Ordering::Relaxed);
+        }
+        PUBLISHED_WRITTEN_LEN.store(written.len(), Ordering::Relaxed);
+    } else {
+        PUBLISHED_WRITTEN_LEN.store(PUBLISHED_OVERFLOW, Ordering::Relaxed);
+    }
+    if by_copy.len() <= PUBLISHED_CAP {
+        for (i, &(o, a, b)) in by_copy.iter().enumerate() {
+            PUBLISHED_C_OWNER[i].store(o, Ordering::Relaxed);
+            PUBLISHED_C_FROM[i].store(a, Ordering::Relaxed);
+            PUBLISHED_C_TO[i].store(b, Ordering::Relaxed);
+        }
+        PUBLISHED_COPY_LEN.store(by_copy.len(), Ordering::Relaxed);
+    } else {
+        PUBLISHED_COPY_LEN.store(PUBLISHED_OVERFLOW, Ordering::Relaxed);
+    }
     IN_AIR_SEQ.store(seq.wrapping_add(2), Ordering::Release);
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
-    if in_air_disjoint(from, to) {
-        return false;
+    if let Some(hit) = try_published_written(from, to) {
+        return hit;
     }
     touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
+}
+
+/// Whether `from..to` falls strictly outside every active flight bounding box
+/// without locking `IN_AIR`. Used in seqlock unit tests alongside exact
+/// `try_published_*` queries.
+#[cfg(test)]
+#[inline]
+fn in_air_disjoint(from: usize, to: usize) -> bool {
+    with_published_seq(|min, max| Some(min >= max || to <= min || from >= max)).unwrap_or(false)
 }
 
 /// Whether what flights in the air may write of title memory `[from, to)`
@@ -5628,10 +5717,10 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// copy's buffer; a texture read-back, or another copy over the same bytes,
 /// lands in title memory only, so `copy`'s card side would not hold it).
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
-    if in_air_disjoint(from, to) {
-        return true;
-    }
     let owner = copy as *const crate::shadow::Shadow as usize;
+    if let Some(only) = try_published_write_only(owner, from, to) {
+        return only;
+    }
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
     now.1
         .iter()
@@ -18255,6 +18344,37 @@ mod in_air_seqlock_tests {
             r.join().expect("reader thread panicked");
         }
         in_air_changed(&[], &[]);
+    }
+
+    #[test]
+    fn published_table_matches_in_air_within_and_beyond_32_ranges() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        in_air_changed(
+            &[(0x1000, 0x2000), (0x8000, 0x9000)],
+            &[(0xAA, 0x1000, 0x2000), (0xBB, 0x8000, 0x9000)],
+        );
+
+        assert_eq!(super::try_published_written(0x500, 0x800), Some(false));
+        assert_eq!(super::try_published_written(0x3000, 0x4000), Some(false));
+        assert_eq!(super::try_published_written(0x1800, 0x1900), Some(true));
+        assert_eq!(super::try_published_written(0x8500, 0x8600), Some(true));
+
+        assert_eq!(super::try_published_write_only(0xAA, 0x1000, 0x1200), Some(true));
+        assert_eq!(super::try_published_write_only(0xAA, 0x8000, 0x8200), Some(false));
+        assert_eq!(super::try_published_write_only(0xAA, 0x3000, 0x4000), Some(true));
+
+        let many: Vec<(usize, usize)> = (0..40).map(|i| (0x10000 + i * 0x100, 0x10080 + i * 0x100)).collect();
+        let many_copy: Vec<(usize, usize, usize)> = many.iter().map(|&(a, b)| (0xAA, a, b)).collect();
+        in_air_changed(&many, &many_copy);
+
+        // Inside [min, max) falls back cleanly to None when >32 ranges.
+        assert_eq!(super::try_published_written(0x10020, 0x10040), None);
+        assert!(flights_write(0x10020, 0x10040));
+        assert!(!flights_write(0x10090, 0x100A0));
+        assert_eq!(super::try_published_write_only(0xAA, 0x10020, 0x10040), None);
+
+        in_air_changed(&[], &[]);
+        assert_eq!(super::try_published_written(0x1000, 0x2000), Some(false));
     }
 }
 
