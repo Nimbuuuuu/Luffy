@@ -69,11 +69,58 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  uwFov: number | null
+  uwHudScale: number | null
+  uwBorderless: string
+  uwLoadingArt: string
+  hdrPaperWhite: number | null
+  hdrMaxNits: number | null
+  pipelineWorkers: number | null
+  inWorldPipelineWorkers: number | null
+  cpuCores: string
+  bgEcores: string
+  driverBgThreads: string
+  driverCacheTrim: string
+  deferLists: string
+  thinThreads: number | null
+  submitAhead: string
+  rtFastTrace: string
+  rtMinimize: string
+  rtPositionsMb: number | null
+  f16Native: string
+  wideTiles: string
+  audioAsync: string
+  audioPriority: string
+  audioBufferMs: number | null
+  dsTouchpad: string
+  dsTriggerRumble: string
+  hapticsGainDb: number | null
+  mouseRawThread: string
+  hidePadCursor: boolean
+  logLevel: string
+  hitchThresholdMs: number | null
+  inspectorHud: boolean
+  inspectorAnomalies: boolean
 }
 
 export interface Theme {
   preset: string
   colors: Values
+  brandTitle: string
+  brandSubtitle: string
+  heroTitle: string
+  logoMode: 'default' | 'monogram' | 'custom' | 'hidden'
+  customLogoPath: string
+  logoSize: number
+  logoShape: 'rounded' | 'circle' | 'square'
+  heroImageMode: 'default' | 'custom' | 'gradient'
+  customHeroPath: string
+  heroHeight: 'compact' | 'normal' | 'tall' | 'hidden'
+  heroDim: number
+  cornerStyle: 'sharp' | 'soft' | 'round'
+  density: 'compact' | 'normal' | 'spacious'
+  railWidth: number
+  sidebarGlow: boolean
 }
 
 export interface Config {

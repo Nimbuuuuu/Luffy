@@ -31,13 +31,75 @@
   color: var(--fg);
 }
 
+:root[data-glow="on"] .rail-nav .nav-item[aria-selected="true"] {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+html[dir="rtl"]:root[data-glow="on"] .rail-nav .nav-item[aria-selected="true"] {
+  box-shadow: inset -3px 0 0 var(--accent);
+}
+
 .rail-nav .nav-item[aria-selected="true"]::before {
   display: none;
+}
+
+.wordmark {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.wordmark-logo {
+  width: var(--logo-size, 34px);
+  height: var(--logo-size, 34px);
+  border-radius: var(--logo-radius, 9px);
+  flex-shrink: 0;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent);
+  background: var(--surface);
+  display: grid;
+  place-items: center;
+}
+
+.wordmark-logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.wordmark-monogram {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: transparent;
+  font-family: var(--font-display);
+  font-style: italic;
+  font-weight: 900;
+  font-size: calc(var(--logo-size, 34px) * 0.56);
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.wordmark-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
 }
 
 .wordmark-name {
   font-style: normal;
   letter-spacing: .045em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wordmark-by {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 
 .waterfront-hero {
@@ -45,12 +107,65 @@
   isolation: isolate;
   display: flex;
   align-items: end;
-  min-height: 304px;
+  min-height: var(--hero-min-h, 304px);
   overflow: clip;
-  border: 1px solid #2c4246;
-  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--border-strong) 80%, transparent);
+  border-radius: calc(var(--r, 8px) + 3px);
   background: #142428 url('./assets/luffy-horizon.png') center 48% / cover no-repeat;
   color: #f7f9f9;
+}
+
+.waterfront-hero.is-custom-img {
+  background-image: none;
+  background-color: var(--bg);
+}
+
+.waterfront-hero.is-gradient {
+  background:
+    radial-gradient(circle at 82% 24%, color-mix(in srgb, var(--accent) 30%, transparent), transparent 56%),
+    linear-gradient(135deg, color-mix(in srgb, var(--surface) 88%, var(--accent)) 0%, var(--bg) 100%);
+}
+
+.waterfront-hero-img {
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 48%;
+  pointer-events: none;
+}
+
+:root[data-glow="on"] .waterfront-hero {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+}
+
+:root[data-hero-height="hidden"] .waterfront-hero {
+  min-height: 0;
+  background: var(--surface);
+  color: var(--fg);
+}
+
+:root[data-hero-height="hidden"] .waterfront-hero::before,
+:root[data-hero-height="hidden"] .waterfront-hero-img {
+  display: none;
+}
+
+:root[data-hero-height="hidden"] .waterfront-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  padding: 16px 22px;
+}
+
+:root[data-hero-height="hidden"] .waterfront-copy h2 {
+  max-width: none;
+  margin: 0;
+  font-size: clamp(20px, 2.8vw, 28px);
 }
 
 .waterfront-hero::before {
@@ -58,8 +173,9 @@
   z-index: -1;
   inset: 0;
   content: "";
-  background: linear-gradient(90deg, #091013f2 0%, #0a1215bc 36%, #0a12152d 71%, transparent 100%),
-    linear-gradient(0deg, #090f12b0 0%, transparent 62%);
+  background:
+    linear-gradient(90deg, rgba(9, 16, 19, calc(0.28 + var(--hero-dim, 55) * 0.0072)) 0%, rgba(10, 18, 21, calc(0.12 + var(--hero-dim, 55) * 0.006)) 40%, rgba(10, 18, 21, calc(var(--hero-dim, 55) * 0.0018)) 74%, transparent 100%),
+    linear-gradient(0deg, rgba(9, 15, 18, calc(0.16 + var(--hero-dim, 55) * 0.0062)) 0%, transparent 64%);
 }
 
 .waterfront-copy {

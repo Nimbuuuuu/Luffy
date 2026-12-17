@@ -214,18 +214,53 @@ export function hasCustomTokenOverrides(theme: Theme): boolean {
   return Object.keys(theme.colors).length > 0
 }
 
-export function buildThemeForPreset(id: PresetId): Theme {
-  const preset = getPreset(id)
-  if (id === 'ink') {
-    return {
-      preset: preset.backendPreset,
-      colors: { ...preset.tokens },
-    }
-  }
+export const BRAND_LAYOUT_DEFAULTS = {
+  brandTitle: 'Luffy',
+  brandSubtitle: 'by Nimbu',
+  heroTitle: 'Luffy',
+  logoMode: 'default' as const,
+  customLogoPath: '',
+  logoSize: 34,
+  logoShape: 'rounded' as const,
+  heroImageMode: 'default' as const,
+  customHeroPath: '',
+  heroHeight: 'normal' as const,
+  heroDim: 55,
+  cornerStyle: 'soft' as const,
+  density: 'normal' as const,
+  railWidth: 204,
+  sidebarGlow: true,
+}
+
+export function normalizeTheme(theme?: Partial<Theme> | null): Theme {
   return {
-    preset: preset.backendPreset,
-    colors: {},
+    preset: theme?.preset ?? 'ember',
+    colors: theme?.colors ? { ...theme.colors } : {},
+    brandTitle: theme?.brandTitle ?? BRAND_LAYOUT_DEFAULTS.brandTitle,
+    brandSubtitle: theme?.brandSubtitle ?? BRAND_LAYOUT_DEFAULTS.brandSubtitle,
+    heroTitle: theme?.heroTitle ?? BRAND_LAYOUT_DEFAULTS.heroTitle,
+    logoMode: theme?.logoMode ?? BRAND_LAYOUT_DEFAULTS.logoMode,
+    customLogoPath: theme?.customLogoPath ?? BRAND_LAYOUT_DEFAULTS.customLogoPath,
+    logoSize: theme?.logoSize ?? BRAND_LAYOUT_DEFAULTS.logoSize,
+    logoShape: theme?.logoShape ?? BRAND_LAYOUT_DEFAULTS.logoShape,
+    heroImageMode: theme?.heroImageMode ?? BRAND_LAYOUT_DEFAULTS.heroImageMode,
+    customHeroPath: theme?.customHeroPath ?? BRAND_LAYOUT_DEFAULTS.customHeroPath,
+    heroHeight: theme?.heroHeight ?? BRAND_LAYOUT_DEFAULTS.heroHeight,
+    heroDim: theme?.heroDim ?? BRAND_LAYOUT_DEFAULTS.heroDim,
+    cornerStyle: theme?.cornerStyle ?? BRAND_LAYOUT_DEFAULTS.cornerStyle,
+    density: theme?.density ?? BRAND_LAYOUT_DEFAULTS.density,
+    railWidth: theme?.railWidth ?? BRAND_LAYOUT_DEFAULTS.railWidth,
+    sidebarGlow: theme?.sidebarGlow ?? BRAND_LAYOUT_DEFAULTS.sidebarGlow,
   }
+}
+
+export function buildThemeForPreset(id: PresetId, base?: Partial<Theme>): Theme {
+  const preset = getPreset(id)
+  return normalizeTheme({
+    ...base,
+    preset: preset.backendPreset,
+    colors: id === 'ink' ? { ...preset.tokens } : {},
+  })
 }
 
 export function resolveEffectiveTokens(theme: Theme): Record<string, string> {
@@ -250,7 +285,8 @@ export function contrastInkForHex(hex: string): string {
   return luminance > 0.54 ? '#0c0c0c' : '#ffffff'
 }
 
-export function applyThemeToDocument(theme: Theme): void {
+export function applyThemeToDocument(rawTheme: Theme): void {
+  const theme = normalizeTheme(rawTheme)
   const root = document.documentElement
   const active = detectActivePreset(theme)
   root.dataset.theme = active
@@ -265,6 +301,34 @@ export function applyThemeToDocument(theme: Theme): void {
       root.style.removeProperty('--' + key)
     }
   }
+
+  const corners = theme.cornerStyle === 'sharp'
+    ? { r: '2px', rin: '2px', md: '4px' }
+    : theme.cornerStyle === 'round'
+      ? { r: '14px', rin: '10px', md: '16px' }
+      : { r: '8px', rin: '6px', md: '10px' }
+  root.style.setProperty('--r', corners.r)
+  root.style.setProperty('--r-in', corners.rin)
+  root.style.setProperty('--radius-xs', corners.rin)
+  root.style.setProperty('--radius-sm', corners.r)
+  root.style.setProperty('--radius-md', corners.md)
+
+  const railWidth = Math.min(268, Math.max(176, Number(theme.railWidth) || 204))
+  root.style.setProperty('--rail-width', `${railWidth}px`)
+
+  const logoSize = Math.min(56, Math.max(20, Number(theme.logoSize) || 34))
+  root.style.setProperty('--logo-size', `${logoSize}px`)
+  const logoRadius = theme.logoShape === 'circle' ? '50%' : theme.logoShape === 'square' ? '3px' : '9px'
+  root.style.setProperty('--logo-radius', logoRadius)
+
+  const heroMinH = theme.heroHeight === 'compact' ? '220px' : theme.heroHeight === 'tall' ? '400px' : '304px'
+  root.style.setProperty('--hero-min-h', heroMinH)
+  const heroDim = Math.min(90, Math.max(0, Number(theme.heroDim ?? 55)))
+  root.style.setProperty('--hero-dim', `${heroDim}%`)
+
+  root.dataset.density = theme.density
+  root.dataset.heroHeight = theme.heroHeight
+  root.dataset.glow = theme.sidebarGlow ? 'on' : 'off'
 }
 
 export function formatCssTokensSnippet(theme: Theme): string {

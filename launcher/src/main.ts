@@ -9,8 +9,14 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
+  advancedAudioFields,
+  advancedCpuPipelineFields,
+  advancedDiagFields,
+  advancedDlssRtFields,
   advancedEngineFields,
+  advancedMemoryFields,
   allowsNative,
+  controllerExtraFields,
   renderDimensions,
   advancedGroup,
   advancedGroups,
@@ -23,6 +29,7 @@ import {
   dualsenseFields,
   gameTabPathKeys,
   graphicsTabFields,
+  graphicsTuningFields,
   fovSlider, fovSetting,
   icons,
   isBinarySwitchDef,
@@ -42,8 +49,10 @@ import {
   type SegmentedOption,
 } from './controls'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, t } from './i18n'
+import defaultLogoUrl from './assets/luffy-logo.jpg'
 import {
   applyThemeToDocument,
+  BRAND_LAYOUT_DEFAULTS,
   buildThemeForPreset,
   contrastInkForHex,
   CORE_TOKEN_KEYS,
@@ -53,6 +62,7 @@ import {
   hasCustomTokenOverrides,
   isValidHex,
   normalizeHex,
+  normalizeTheme,
   PALETTE_PRESETS,
   resolveEffectiveTokens,
   THEME_TOKENS,
@@ -201,6 +211,9 @@ let untestedOpen = false
 let paletteOpen = false
 let tokensOpen = false
 let colorSaveTimer: number | undefined
+let brandSaveTimer: number | undefined
+let customLogoDataUrl = ''
+let customHeroDataUrl = ''
 const copyFeedback = new WeakMap<HTMLButtonElement, { html: string; timer: number }>()
 let bindingsState: Bindings | undefined
 let bindingsPath = ''
@@ -1320,6 +1333,14 @@ function renderQuickGraphicsInner(): string {
     : t('Size of the game window.')
 
   return `
+    <div class="quick-presets-bar" role="group" aria-label="${tx('One-click profiles')}">
+      <span class="quick-presets-label">${tx('One-click profile')}</span>
+      <div class="quick-presets-actions">
+        <button type="button" class="btn sm" data-action="quick-preset-accuracy">${tx('Xbox Accuracy (30 FPS)')}</button>
+        <button type="button" class="btn sm" data-action="quick-preset-smooth">${tx('Smooth 30 (DLSS Quality)')}</button>
+        <button type="button" class="btn sm" data-action="quick-preset-max">${tx('Max Visuals')}</button>
+      </div>
+    </div>
     <div class="quick-grid">
       ${row(
         t('Console profile'),
@@ -1400,10 +1421,114 @@ function updateFactsBar(): void {
   if (bar) replaceContent(bar, renderFactsBarInner())
 }
 
+function renderBrandWordmarkHtml(): string {
+  const th = normalizeTheme(config?.theme)
+  const title = th.brandTitle.trim()
+  const sub = th.brandSubtitle.trim()
+  let logoHtml = ''
+  if (th.logoMode === 'custom' && customLogoDataUrl) {
+    logoHtml = `<span class="wordmark-logo" data-tauri-drag-region><img class="wordmark-logo-img" src="${customLogoDataUrl}" alt="" data-tauri-drag-region></span>`
+  } else if (th.logoMode === 'monogram') {
+    const ch = (title || sub || 'L').slice(0, 1).toUpperCase()
+    logoHtml = `<span class="wordmark-logo wordmark-monogram" data-tauri-drag-region aria-hidden="true">${esc(ch)}</span>`
+  } else if (th.logoMode !== 'hidden') {
+    logoHtml = `<span class="wordmark-logo" data-tauri-drag-region><img class="wordmark-logo-img" src="${defaultLogoUrl}" alt="" data-tauri-drag-region></span>`
+  }
+  const titleHtml = title ? `<span class="wordmark-name" data-tauri-drag-region>${esc(title)}</span>` : ''
+  const subHtml = sub ? `<span class="wordmark-by" data-tauri-drag-region>${esc(sub)}</span>` : ''
+  return `${logoHtml}<div class="wordmark-text" data-tauri-drag-region>${titleHtml}${subHtml}</div>`
+}
+
+function updateBrandChrome(): void {
+  applyThemeToDocument(config.theme)
+  const box = el('shell-wordmark')
+  if (box) {
+    const th = normalizeTheme(config.theme)
+    const label = [th.brandTitle.trim(), th.brandSubtitle.trim()].filter(Boolean).join(' ') || 'Luffy'
+    box.setAttribute('aria-label', label)
+    box.innerHTML = renderBrandWordmarkHtml()
+  }
+}
+
+function scheduleBrandSave(label?: string): void {
+  if (brandSaveTimer !== undefined) window.clearTimeout(brandSaveTimer)
+  brandSaveTimer = window.setTimeout(() => {
+    brandSaveTimer = undefined
+    void saveConfig(label).catch(() => undefined)
+  }, 240)
+}
+
+async function hydrateCustomImages(): Promise<void> {
+  const th = normalizeTheme(config.theme)
+  let changed = false
+  if (th.logoMode === 'custom' && th.customLogoPath) {
+    try {
+      const next = await invoke<string>('validator_read_image_data_url', { path: th.customLogoPath })
+      if (next !== customLogoDataUrl) {
+        customLogoDataUrl = next
+        changed = true
+      }
+    } catch {
+      customLogoDataUrl = ''
+    }
+  }
+  if (th.heroImageMode === 'custom' && th.customHeroPath) {
+    try {
+      const next = await invoke<string>('validator_read_image_data_url', { path: th.customHeroPath })
+      if (next !== customHeroDataUrl) {
+        customHeroDataUrl = next
+        changed = true
+      }
+    } catch {
+      customHeroDataUrl = ''
+    }
+  }
+  if (changed) {
+    updateBrandChrome()
+    if (tab === 'Play') renderPane()
+  }
+}
+
+async function pickThemeImage(kind: 'logo' | 'hero'): Promise<void> {
+  const chosen = await open({
+    title: t(kind === 'logo' ? 'Choose custom logo' : 'Choose banner image'),
+    multiple: false,
+    filters: [{ name: t('Image files'), extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'ico', 'svg'] }],
+  })
+  if (typeof chosen !== 'string' || !chosen) return
+  const dataUrl = await invoke<string>('validator_read_image_data_url', { path: chosen })
+  if (kind === 'logo') {
+    customLogoDataUrl = dataUrl
+    config.theme.customLogoPath = chosen
+    config.theme.logoMode = 'custom'
+  } else {
+    customHeroDataUrl = dataUrl
+    config.theme.customHeroPath = chosen
+    config.theme.heroImageMode = 'custom'
+  }
+  updateBrandChrome()
+  if (tab === 'Play') renderPane()
+  else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  await saveConfig(t(kind === 'logo' ? 'Logo updated' : 'Banner updated'))
+}
+
 function renderPlayHero(): string {
-  return '<section class="waterfront-hero" aria-labelledby="waterfront-title">' +
+  const th = normalizeTheme(config.theme)
+  const heading = th.heroTitle.trim()
+  const useCustom = th.heroImageMode === 'custom' && !!customHeroDataUrl
+  const cls = [
+    'waterfront-hero',
+    th.heroImageMode === 'gradient' ? 'is-gradient' : '',
+    useCustom ? 'is-custom-img' : '',
+  ].filter(Boolean).join(' ')
+  const customImg = useCustom
+    ? `<img class="waterfront-hero-img" src="${customHeroDataUrl}" alt="" aria-hidden="true">`
+    : ''
+  const titleHtml = heading ? `<h2 id="waterfront-title">${esc(heading)}</h2>` : ''
+  return `<section class="${cls}" aria-label="${esc(heading || 'Luffy')}">` +
+    customImg +
     '<div class="waterfront-copy">' +
-    '<h2 id="waterfront-title">Claude Theft Auto</h2>' +
+    titleHtml +
     '<div class="waterfront-actions">' +
     '<button type="button" class="btn primary" id="hero-play" data-action="hero-play">' +
     icons.play + '<span>' + tx('Play') + '</span></button>' +
@@ -2078,9 +2203,16 @@ function renderAppearanceSection(): string {
       <span class="select-chevron">${icons.chevron}</span>
     </div>`
 
+  const th = normalizeTheme(config.theme)
+  const logoFileName = th.customLogoPath ? baseName(th.customLogoPath) : ''
+  const heroFileName = th.customHeroPath ? baseName(th.customHeroPath) : ''
+
   return `
     <div class="adv-section">
-      <h3 class="adv-section-title">${esc(t('Appearance & Language'))}</h3>
+      <div class="adv-section-head">
+        <h3 class="adv-section-title">${esc(t('Appearance & Branding'))}</h3>
+        <button type="button" class="btn sm ghost" data-action="reset-brand-layout">${icons.revert}<span>${tx('Reset branding & layout')}</span></button>
+      </div>
       <div class="flat-rows">
         <div class="setting-row">
           <div class="setting-info">
@@ -2126,6 +2258,169 @@ function renderAppearanceSection(): string {
               </span>
               <span id="palette-trigger-name">${esc(custom ? t('{0} (Custom)', t(preset.name)) : t(preset.name))}</span>
             </button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label class="setting-label" for="brand-title-input">${tx('Brand Title')}</label>
+            </div>
+            <p class="setting-desc">${tx('Main name displayed at the top of the sidebar.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <input class="input brand-input-inline" id="brand-title-input" maxlength="48" data-theme-text="brandTitle" value="${esc(th.brandTitle)}" placeholder="Luffy">
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label class="setting-label" for="brand-subtitle-input">${tx('Brand Subtitle')}</label>
+            </div>
+            <p class="setting-desc">${tx('Secondary badge under the brand title (leave blank to hide).')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <input class="input brand-input-inline" id="brand-subtitle-input" maxlength="48" data-theme-text="brandSubtitle" value="${esc(th.brandSubtitle)}" placeholder="by Nimbu">
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">${tx('Logo Emblem')}</span>
+            </div>
+            <p class="setting-desc">${tx('Choose built-in Luffy artwork, a monogram badge, your own image file, or hide it.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="brand-media-control">
+              ${renderChoices('theme', 'logoMode', 'Logo Emblem', th.logoMode, [
+                { value: 'default', label: 'Luffy Logo' },
+                { value: 'monogram', label: 'Monogram' },
+                { value: 'custom', label: 'Custom image' },
+                { value: 'hidden', label: 'Hidden' },
+              ])}
+              <div class="brand-path-row">
+                ${logoFileName ? `<span class="brand-path-chip" title="${esc(th.customLogoPath)}">${esc(logoFileName)}</span>` : ''}
+                <button type="button" class="btn sm" data-action="pick-brand-logo">${icons.folder}<span>${tx('Choose Image')}</span></button>
+                ${th.customLogoPath ? `<button type="button" class="btn sm ghost" data-action="clear-brand-logo">${tx('Clear')}</button>` : ''}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label class="setting-label" for="brand-logo-size">${tx('Logo Size & Shape')}</label>
+            </div>
+            <p class="setting-desc">${tx('Adjust the sidebar icon size in pixels and corner mask.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="brand-media-control">
+              <div class="slider-control">
+                <input type="range" id="brand-logo-size" class="slider-input" data-theme-range="logoSize" min="20" max="56" step="1"
+                  value="${th.logoSize}" style="--fill:${((th.logoSize - 20) / 36) * 100}%">
+                <span class="slider-readout" id="theme-readout-logoSize">${th.logoSize}px</span>
+              </div>
+              ${renderChoices('theme', 'logoShape', 'Logo Shape', th.logoShape, [
+                { value: 'rounded', label: 'Rounded' },
+                { value: 'circle', label: 'Circle' },
+                { value: 'square', label: 'Square' },
+              ])}
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label class="setting-label" for="hero-title-input">${tx('Play Banner Heading')}</label>
+            </div>
+            <p class="setting-desc">${tx('Title shown inside the Play tab hero banner (leave blank to hide).')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <input class="input brand-input-inline" id="hero-title-input" maxlength="64" data-theme-text="heroTitle" value="${esc(th.heroTitle)}" placeholder="Luffy">
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">${tx('Play Banner Background')}</span>
+            </div>
+            <p class="setting-desc">${tx('Use default horizon art, upload a custom wallpaper, or switch to a clean gradient.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="brand-media-control">
+              ${renderChoices('theme', 'heroImageMode', 'Play Banner Background', th.heroImageMode, [
+                { value: 'default', label: 'Default horizon' },
+                { value: 'custom', label: 'Custom image' },
+                { value: 'gradient', label: 'Theme gradient' },
+              ])}
+              <div class="brand-path-row">
+                ${heroFileName ? `<span class="brand-path-chip" title="${esc(th.customHeroPath)}">${esc(heroFileName)}</span>` : ''}
+                <button type="button" class="btn sm" data-action="pick-brand-hero">${icons.folder}<span>${tx('Choose Image')}</span></button>
+                ${th.customHeroPath ? `<button type="button" class="btn sm ghost" data-action="clear-brand-hero">${tx('Clear')}</button>` : ''}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label class="setting-label" for="brand-hero-dim">${tx('Play Banner Layout & Vignette')}</label>
+            </div>
+            <p class="setting-desc">${tx('Set hero banner height or collapse to a compact bar, and adjust overlay darkness.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="brand-media-control">
+              ${renderChoices('theme', 'heroHeight', 'Play Banner Height', th.heroHeight, [
+                { value: 'compact', label: 'Compact' },
+                { value: 'normal', label: 'Normal' },
+                { value: 'tall', label: 'Tall' },
+                { value: 'hidden', label: 'Compact bar' },
+              ])}
+              <div class="slider-control">
+                <input type="range" id="brand-hero-dim" class="slider-input" data-theme-range="heroDim" min="0" max="90" step="1"
+                  value="${th.heroDim}" style="--fill:${(th.heroDim / 90) * 100}%">
+                <span class="slider-readout" id="theme-readout-heroDim">${th.heroDim}%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">${tx('Corner Radius & Density')}</span>
+            </div>
+            <p class="setting-desc">${tx('Controls button/panel roundness and vertical row spacing across all pages.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="brand-media-control">
+              ${renderChoices('theme', 'cornerStyle', 'Corner Radius', th.cornerStyle, [
+                { value: 'sharp', label: 'Sharp' },
+                { value: 'soft', label: 'Soft' },
+                { value: 'round', label: 'Round' },
+              ])}
+              ${renderChoices('theme', 'density', 'Spacing Density', th.density, [
+                { value: 'compact', label: 'Compact' },
+                { value: 'normal', label: 'Normal' },
+                { value: 'spacious', label: 'Spacious' },
+              ])}
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label class="setting-label" for="brand-rail-width">${tx('Sidebar Width & Accent Glow')}</label>
+            </div>
+            <p class="setting-desc">${tx('Customize navigation rail width and accent highlight borders.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="brand-media-control">
+              <div class="slider-control">
+                <input type="range" id="brand-rail-width" class="slider-input" data-theme-range="railWidth" min="176" max="268" step="2"
+                  value="${th.railWidth}" style="--fill:${((th.railWidth - 176) / 92) * 100}%">
+                <span class="slider-readout" id="theme-readout-railWidth">${th.railWidth}px</span>
+              </div>
+              ${renderSwitch('theme', 'sidebarGlow', 'Accent edge glow', th.sidebarGlow)}
+            </div>
           </div>
         </div>
       </div>
@@ -2240,7 +2535,7 @@ function renderKeybindsTab(): string {
 
     <div class="adv-section">
       <h3 class="adv-section-title">${tx('DualSense Controller')}</h3>
-      <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
+      <div class="flat-rows">${[...dualsenseFields, ...controllerExtraFields].map(renderFieldByKey).join('')}</div>
     </div>
 
     <div class="adv-section">
@@ -2365,6 +2660,10 @@ function drawSettingsTabContent(): void {
     replaceContent(host, `
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
+        <h3 class="adv-section-title">${tx('HDR & Ultrawide Fine-Tuning')}</h3>
+        <div class="flat-rows">${graphicsTuningFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('Post-Processing & Screen Effects'))}</h3>
         <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
       </div>
@@ -2459,7 +2758,11 @@ function drawSettingsTabContent(): void {
       })
       .join('')
 
-  const engineHtml = filterKeys(advancedEngineFields, 'Engine & Performance Tuning', 'engine performance tuning')
+  const dlssRtHtml = filterKeys(advancedDlssRtFields, 'DLSS, Shaders & Ray Tracing', 'dlss rt ray tracing shader fp16 wave')
+  const cpuPipelineHtml = filterKeys(advancedCpuPipelineFields, 'CPU, Threads & Pipeline Compilation', 'cpu threads pipeline workers defer submit core ecore driver')
+  const memoryHtml = filterKeys(advancedMemoryFields, 'Memory & Streaming', 'memory vram mips directstorage taa blur sync')
+  const audioHtml = filterKeys(advancedAudioFields, 'Audio Engine', 'audio opus dsp buffer latency')
+  const diagHtml = filterKeys(advancedDiagFields, 'Diagnostics & Inspector', 'log level hitch inspector anomaly dred crash')
   const overridesHtml =
     filterKeys(advancedOverrideFields, 'Overrides & Entitlements', 'overrides entitlements mfg unlocker') +
     (matches('shader replacements folder override', 'shaderReplace', t('Shader Replacements Folder')) ? renderPathSettingRow('shaderReplace') : '')
@@ -2481,20 +2784,21 @@ function drawSettingsTabContent(): void {
     .join('')
 
   let sections = ''
-  if (engineHtml) {
-    sections += `
+  const appendSection = (title: string, html: string) => {
+    if (html) {
+      sections += `
       <div class="adv-section">
-        <h3 class="adv-section-title">${tx('DLSS and performance')}</h3>
-        <div class="flat-rows">${engineHtml}</div>
+        <h3 class="adv-section-title">${tx(title)}</h3>
+        <div class="flat-rows">${html}</div>
       </div>`
+    }
   }
-  if (overridesHtml) {
-    sections += `
-      <div class="adv-section">
-        <h3 class="adv-section-title">${tx('Overrides & Entitlements')}</h3>
-        <div class="flat-rows">${overridesHtml}</div>
-      </div>`
-  }
+  appendSection('DLSS, Shaders & Ray Tracing', dlssRtHtml)
+  appendSection('CPU, Threads & Pipeline Compilation', cpuPipelineHtml)
+  appendSection('Memory & Streaming', memoryHtml)
+  appendSection('Audio Engine', audioHtml)
+  appendSection('Diagnostics & Inspector', diagHtml)
+  appendSection('Overrides & Entitlements', overridesHtml)
   if (untestedGroupsHtml) {
     const isOpen = words.length > 0 || untestedOpen
     sections += `
@@ -3515,6 +3819,73 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
+function applyQuickPerformanceProfile(profile: 'accuracy' | 'smooth' | 'max'): void {
+  const nvidia = isNvidiaGpu()
+  const writeTitle = (patch: Record<string, string>) => {
+    Object.assign(pendingSettingWrites, patch)
+    Object.assign(values, patch)
+  }
+  if (profile === 'accuracy') {
+    config.launch.console = 'series-s'
+    config.launch.rt = 'hardware'
+    config.launch.rtFastTrace = 'default'
+    config.launch.rtMinimize = 'auto'
+    config.launch.cpuCores = 'fast'
+    config.launch.deferLists = '1'
+    config.launch.submitAhead = '1'
+    config.launch.driverBgThreads = 'low'
+    writeTitle({
+      upscaler: 'off',
+      upscaler_mode: 'default',
+      frame_generation: 'default',
+      frame_rate: '30',
+      texture_detail: 'default',
+      reflex: 'on',
+    })
+    void saveConfig(t('Xbox Accuracy (30 FPS)')).catch(() => undefined)
+    void flushSettingWrites(t('Xbox Accuracy (30 FPS)'))
+  } else if (profile === 'smooth') {
+    config.launch.rt = 'hardware'
+    config.launch.rtFastTrace = 'tlas'
+    config.launch.rtMinimize = 'auto'
+    config.launch.cpuCores = 'fast'
+    config.launch.deferLists = '1'
+    config.launch.submitAhead = '1'
+    config.launch.driverBgThreads = 'low'
+    writeTitle({
+      upscaler: nvidia ? 'dlss' : 'fsr',
+      upscaler_mode: 'quality',
+      frame_generation: 'default',
+      frame_rate: '30',
+      reflex: 'on',
+    })
+    void saveConfig(t('Smooth 30 (DLSS Quality)')).catch(() => undefined)
+    void flushSettingWrites(t('Smooth 30 (DLSS Quality)'))
+  } else {
+    config.launch.console = 'series-x'
+    config.launch.useMfgUnlocker = nvidia
+    config.launch.rt = 'hardware'
+    config.launch.rtFastTrace = 'all'
+    config.launch.rtMinimize = 'default'
+    config.launch.cpuCores = 'fast'
+    config.launch.deferLists = '1'
+    config.launch.submitAhead = '1'
+    writeTitle({
+      upscaler: nvidia ? 'dlss' : 'fsr',
+      upscaler_mode: 'quality',
+      frame_generation: '2x',
+      frame_generator: nvidia ? 'dlss' : 'fsr',
+      frame_rate: '60',
+      texture_detail: 'default',
+      reflex: 'on',
+    })
+    void saveConfig(t('Max Visuals')).catch(() => undefined)
+    void flushSettingWrites(t('Max Visuals'))
+  }
+  if (tab === 'Play') updateQuickGraphics()
+  else refreshSettingsViewPreservingFocus()
+}
+
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
   if (nvidia) {
@@ -3576,7 +3947,7 @@ async function resetActiveSettingsTab(): Promise<void> {
   let tabLabel = ''
   if (settingsTab === 'graphics') {
     tabLabel = 'Graphics'
-    launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
+    launchChanged = resetKeys([...graphicsTabFields, ...graphicsTuningFields, ...postfxFields, ...worldFields])
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)
@@ -3947,13 +4318,52 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'palette-reset': {
       const activePreset = detectActivePreset(config.theme)
       const custom = hasCustomTokenOverrides(config.theme)
-      config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('ember')
+      config.theme = custom ? buildThemeForPreset(activePreset, config.theme) : buildThemeForPreset('ember', config.theme)
       applyThemeToDocument(config.theme)
       drawPaletteDrawer()
       updatePaletteTrigger()
       await saveConfig()
       break
     }
+    case 'pick-brand-logo':
+      await pickThemeImage('logo')
+      break
+    case 'clear-brand-logo':
+      customLogoDataUrl = ''
+      config.theme.customLogoPath = ''
+      if (config.theme.logoMode === 'custom') config.theme.logoMode = 'default'
+      updateBrandChrome()
+      drawSettingsTabContent()
+      await saveConfig(t('Logo cleared'))
+      break
+    case 'pick-brand-hero':
+      await pickThemeImage('hero')
+      break
+    case 'clear-brand-hero':
+      customHeroDataUrl = ''
+      config.theme.customHeroPath = ''
+      if (config.theme.heroImageMode === 'custom') config.theme.heroImageMode = 'default'
+      if (tab === 'Play') renderPane()
+      else drawSettingsTabContent()
+      await saveConfig(t('Banner image cleared'))
+      break
+    case 'reset-brand-layout':
+      customLogoDataUrl = ''
+      customHeroDataUrl = ''
+      Object.assign(config.theme, { ...BRAND_LAYOUT_DEFAULTS })
+      updateBrandChrome()
+      drawSettingsTabContent()
+      await saveConfig(t('Branding and layout reset'))
+      break
+    case 'quick-preset-accuracy':
+      applyQuickPerformanceProfile('accuracy')
+      break
+    case 'quick-preset-smooth':
+      applyQuickPerformanceProfile('smooth')
+      break
+    case 'quick-preset-max':
+      applyQuickPerformanceProfile('max')
+      break
     case 'palette-copy': {
       const css = formatCssTokensSnippet(config.theme)
       await navigator.clipboard.writeText(css)
@@ -4440,6 +4850,13 @@ function wireEvents(): void {
         if (kind === 'setting') {
           saveTitleSetting(key, val)
           refreshSettingsViewPreservingFocus()
+        } else if (kind === 'theme') {
+          Object.assign(config.theme, { [key]: val })
+          updateBrandChrome()
+          if (key === 'logoMode' && val === 'custom' && config.theme.customLogoPath) void hydrateCustomImages()
+          if (key === 'heroImageMode' && val === 'custom' && config.theme.customHeroPath) void hydrateCustomImages()
+          drawSettingsTabContent()
+          void saveConfig(t('Appearance updated'))
         } else {
           setLaunchOptionValue(key as keyof LaunchOptions, val)
         }
@@ -4465,7 +4882,7 @@ function wireEvents(): void {
         appendConsoleLines(logLines, true)
       } else if (button.dataset.preset) {
         const nextPreset = button.dataset.preset as PresetId
-        config.theme = buildThemeForPreset(nextPreset)
+        config.theme = buildThemeForPreset(nextPreset, config.theme)
         applyThemeToDocument(config.theme)
         drawPaletteDrawer()
         updatePaletteTrigger()
@@ -4500,6 +4917,15 @@ function wireEvents(): void {
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
+    } else if (target.dataset.theme === 'sidebarGlow' && target instanceof HTMLInputElement) {
+      config.theme.sidebarGlow = target.checked
+      updateBrandChrome()
+      void saveConfig(t('Appearance updated'))
+    } else if (target.dataset.themeText) {
+      const k = target.dataset.themeText as 'brandTitle' | 'brandSubtitle' | 'heroTitle'
+      config.theme[k] = target.value
+      updateBrandChrome()
+      void saveConfig(t('Branding updated'))
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
     } else if (target.dataset.kbBool && bindingsState) {
@@ -4582,6 +5008,24 @@ function wireEvents(): void {
         const numInput = document.querySelector<HTMLInputElement>(`input[data-kb-num="${key}"]`)
         if (numInput) numInput.value = String(parsed)
         scheduleBindingsSave(t('Sensitivity saved'))
+      }
+    } else if (target.dataset.themeText) {
+      const k = target.dataset.themeText as 'brandTitle' | 'brandSubtitle' | 'heroTitle'
+      config.theme[k] = target.value
+      updateBrandChrome()
+      scheduleBrandSave(t('Branding updated'))
+    } else if (target.dataset.themeRange) {
+      const k = target.dataset.themeRange as 'logoSize' | 'heroDim' | 'railWidth'
+      const parsed = Number.parseInt(target.value, 10)
+      if (Number.isFinite(parsed)) {
+        config.theme[k] = parsed
+        const min = Number.parseFloat(target.min)
+        const max = Number.parseFloat(target.max)
+        target.style.setProperty('--fill', `${((parsed - min) / (max - min)) * 100}%`)
+        const readout = el(`theme-readout-${k}`)
+        if (readout) readout.textContent = k === 'heroDim' ? `${parsed}%` : `${parsed}px`
+        updateBrandChrome()
+        scheduleBrandSave(t('Layout updated'))
       }
     } else if (target.dataset.swatchPicker) {
       const key = target.dataset.swatchPicker
@@ -4827,9 +5271,8 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="Luffy by Nimbu">
-            <span class="wordmark-name" data-tauri-drag-region>Luffy</span>
-            <span class="wordmark-by" data-tauri-drag-region>by Nimbu</span>
+          <div class="wordmark" id="shell-wordmark" data-tauri-drag-region aria-label="${esc([normalizeTheme(config?.theme).brandTitle, normalizeTheme(config?.theme).brandSubtitle].filter(Boolean).join(' ') || 'Luffy')}">
+            ${renderBrandWordmarkHtml()}
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${TABS.map(
@@ -4920,11 +5363,13 @@ async function changeLanguage(value: string): Promise<void> {
 async function main(): Promise<void> {
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
+  config.theme = normalizeTheme(config.theme)
   if (boot.initialTab && TABS.some(entry => entry.id === boot.initialTab)) {
     tab = boot.initialTab
   }
   await setLanguage(config.language, boot.systemLanguage).catch(() => setLanguage('en', null))
   mountShell()
+  void hydrateCustomImages()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
