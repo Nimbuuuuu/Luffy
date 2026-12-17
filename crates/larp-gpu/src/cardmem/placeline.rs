@@ -17,21 +17,35 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| crate::enabled_by_default("LARP_PLACE_MOVE"))
 }
 
-pub(crate) struct Mark(AtomicU64);
+pub(crate) struct Mark {
+    state: AtomicU64,
+    cooldown_until: AtomicU64,
+}
 
 impl Mark {
     pub(crate) const fn new() -> Self {
-        Self(AtomicU64::new(UNTRACKED))
+        Self {
+            state: AtomicU64::new(UNTRACKED),
+            cooldown_until: AtomicU64::new(0),
+        }
     }
 
     pub(crate) fn spilled(&mut self) {
         if enabled() {
-            *self.0.get_mut() = SPILLED;
+            *self.state.get_mut() = SPILLED;
+            *self.cooldown_until.get_mut() = 0;
+        }
+    }
+
+    pub(crate) fn spilled_until(&mut self, frame: u64) {
+        if enabled() {
+            *self.state.get_mut() = SPILLED;
+            *self.cooldown_until.get_mut() = frame;
         }
     }
 
     pub(crate) fn asked(&self, who: Who) {
-        let state = self.0.load(Relaxed);
+        let state = self.state.load(Relaxed);
         if state == UNTRACKED || state == INELIGIBLE
             || matches!(who, Who::CopySource | Who::CopyDest | Who::Fill | Who::RtRange)
         {
@@ -41,27 +55,28 @@ impl Mark {
         if state < now {
             // A recording thread may declare a write while another is
             // recording a read. INELIGIBLE must remain terminal.
-            self.0.fetch_max(now, Relaxed);
+            self.state.fetch_max(now, Relaxed);
         }
     }
 
     pub(crate) fn wrote(&self) {
-        if self.0.load(Relaxed) != UNTRACKED {
-            self.0.store(INELIGIBLE, Relaxed);
+        if self.state.load(Relaxed) != UNTRACKED {
+            self.state.store(INELIGIBLE, Relaxed);
         }
     }
 
     pub(crate) fn promoted(&self) {
-        self.0.store(INELIGIBLE, Relaxed);
+        self.state.store(INELIGIBLE, Relaxed);
     }
 
     fn eligible(&self) -> bool {
-        !matches!(self.0.load(Relaxed), UNTRACKED | INELIGIBLE)
+        !matches!(self.state.load(Relaxed), UNTRACKED | INELIGIBLE)
     }
 
     pub(crate) fn recent(&self, frame: u64) -> bool {
-        let state = self.0.load(Relaxed);
-        state > SPILLED && state != INELIGIBLE && state >= frame + 1
+        let state = self.state.load(Relaxed);
+        let ready_at = self.cooldown_until.load(Relaxed);
+        state > SPILLED && state != INELIGIBLE && state >= frame + 1 && frame >= ready_at
     }
 }
 
@@ -76,14 +91,24 @@ pub(crate) fn note(copy: &Arc<Shadow>) {
     }
 }
 
+fn allow_promotions(demoted_bytes: u64, figures: Option<super::Figures>, pressure_level: u32) -> bool {
+    if demoted_bytes > 0 || pressure_level > 0 {
+        return false;
+    }
+    !figures.is_some_and(|f| f.used >= f.target() || f.over_budget())
+}
+
 /// Called under the submission lock before planning any new flight.
 pub(crate) fn mover() {
-    if !enabled() {
-        return;
-    }
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
     if LAST.swap(frame, Relaxed) == frame {
+        return;
+    }
+
+    // Reclaim cold carded copies under VRAM pressure before considering promotions.
+    let demoted = crate::shadow::demote_cold_cards(frame);
+    if !enabled() || !allow_promotions(demoted, super::figures(), super::pressure_level()) {
         return;
     }
 
@@ -136,7 +161,8 @@ mod tests {
     #[test]
     fn only_recent_read_only_bindings_are_candidates() {
         let frame = crate::frame::current();
-        let mark = Mark(AtomicU64::new(SPILLED));
+        let mut mark = Mark::new();
+        mark.state = AtomicU64::new(SPILLED);
         mark.asked(Who::CopySource);
         assert!(!mark.recent(frame));
         mark.asked(Who::Vertex);
@@ -144,9 +170,23 @@ mod tests {
         assert!(mark.recent(frame));
         assert!(mark.recent(frame + 1));
         assert!(!mark.recent(frame + 2));
+        mark.spilled_until(frame + 1);
+        mark.asked(Who::Vertex);
+        assert!(!mark.recent(frame), "demotion cooldown blocks immediate repromotion");
+        assert!(mark.recent(frame + 1), "eligible once cooldown elapses");
         mark.wrote();
         mark.asked(Who::Index);
         assert!(!mark.recent(frame));
         assert!(!mark.eligible());
+    }
+
+    #[test]
+    fn promotions_pause_under_demotion_pressure_or_target_exceeded() {
+        let over_target = Some(super::super::Figures { budget: 7100 << 20, system: 7100 << 20, used: 7000 << 20 });
+        let roomy = Some(super::super::Figures { budget: 7100 << 20, system: 7100 << 20, used: 4000 << 20 });
+        assert!(!allow_promotions(64 << 20, roomy, 0));
+        assert!(!allow_promotions(0, roomy, 1));
+        assert!(!allow_promotions(0, over_target, 0));
+        assert!(allow_promotions(0, roomy, 0));
     }
 }

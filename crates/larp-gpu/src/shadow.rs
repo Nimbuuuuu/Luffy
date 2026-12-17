@@ -273,6 +273,41 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+const DEMOTE_PER_FRAME: u64 = 64 << 20;
+const DEMOTE_OVER_BUDGET_PER_FRAME: u64 = 128 << 20;
+const DEMOTE_COOLDOWN_FRAMES: u64 = 180;
+
+fn env_mb_override(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .and_then(|mb| mb.checked_shl(20))
+}
+
+fn card_copies_override() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_mb_override("LARP_CARD_COPIES_MB"))
+}
+
+fn card_most_for(figures: Option<crate::cardmem::Figures>, override_bytes: Option<u64>) -> u64 {
+    if let Some(bytes) = override_bytes {
+        return bytes;
+    }
+    match figures {
+        // Tight VRAM (< 10 GiB, e.g. 8 GB RTX 5060 ~7.1 GiB budget): reserve VRAM for
+        // streamed textures and RT structures instead of letting Pool::Copies take 1+ GiB.
+        Some(f) if f.budget != 0 && f.budget < (10 << 30) => (f.budget / 14).clamp(256 << 20, 512 << 20),
+        _ => CARD_MOST,
+    }
+}
+
+fn card_most() -> u64 {
+    card_most_for(crate::cardmem::figures(), card_copies_override())
+}
+
+/// Cold carded buffer copies demoted back to system memory under VRAM pressure:
+/// count and VRAM bytes scheduled for retirement, plus mapped windows retired early.
+static CARD_DEMOTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -321,8 +356,11 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
-    if size < least || size >= 1 << 30 {
+    let (least, most) = (CARD_LEAST, card_most());
+    if size < least || size >= 1 << 30 || most == 0 {
+        if size >= least && size < 1 << 30 && most == 0 {
+            *spilled = true;
+        }
         return None;
     }
     let host = host()?;
@@ -370,6 +408,25 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+
+fn window_mapped_override() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| env_mb_override("LARP_WINDOW_MAPPED_MB"))
+}
+
+fn window_mapped_most_for(figures: Option<crate::cardmem::Figures>, override_bytes: Option<u64>) -> u64 {
+    if let Some(bytes) = override_bytes {
+        return bytes;
+    }
+    match figures {
+        Some(f) if f.budget != 0 && f.budget < (10 << 30) => (f.budget / 16).clamp(256 << 20, 512 << 20),
+        _ => WINDOW_MAPPED_MOST,
+    }
+}
+
+fn window_mapped_most() -> u64 {
+    window_mapped_most_for(crate::cardmem::figures(), window_mapped_override())
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -433,7 +490,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -2045,6 +2102,176 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+fn mapped_window_idle_for(
+    figures: Option<crate::cardmem::Figures>,
+    mapped_bytes: u64,
+    mapped_cap: u64,
+    ram_idle_ms: u64,
+) -> (u64, u64) {
+    match figures {
+        Some(f) if f.used > f.target() || (mapped_cap > 0 && mapped_bytes > mapped_cap) => (500, 2),
+        Some(f) if f.budget != 0 && f.budget < (10 << 30) && mapped_cap > 0 && mapped_bytes > mapped_cap / 2 => {
+            (ram_idle_ms.min(2_000), 4)
+        }
+        _ => (ram_idle_ms, 4),
+    }
+}
+
+fn demote_plan(figures: crate::cardmem::Figures, card_bytes: u64, card_cap: u64) -> Option<(u64, u64, u64)> {
+    let over_cap = card_bytes.saturating_sub(card_cap);
+    if figures.over_budget() {
+        let excess = figures.used.saturating_sub(figures.target()).min(DEMOTE_OVER_BUDGET_PER_FRAME);
+        Some((excess.max(over_cap).min(DEMOTE_OVER_BUDGET_PER_FRAME), 500, 10))
+    } else if figures.used > figures.target() {
+        let excess = figures.used.saturating_sub(figures.target()).min(DEMOTE_PER_FRAME);
+        Some((excess.max(over_cap).min(DEMOTE_PER_FRAME), 1_500, 30))
+    } else if over_cap > 0 {
+        Some((over_cap.min(DEMOTE_PER_FRAME), 3_000, 60))
+    } else {
+        None
+    }
+}
+
+/// Demotes cold card-resident `BUFFERS` shadow copies back to system RAM when DXGI
+/// VRAM usage exceeds target or `Pool::Copies` exceeds its adaptive budget cap.
+///
+/// Called under the submission lock before planning new flights. Every retired VRAM
+/// `Shadow` is handed to [`crate::host::retire`] outside `BUFFERS.write()`, keeping it
+/// alive until GPU queue fences complete.
+pub(crate) fn demote_cold_cards(frame: u64) -> u64 {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| crate::enabled_by_default("LARP_CARD_DEMOTE")) {
+        return 0;
+    }
+    if !crate::host::shadow_ram_ok() {
+        return 0;
+    }
+    let Some(figures) = crate::cardmem::figures() else {
+        return 0;
+    };
+    let card_cap = card_most_for(Some(figures), card_copies_override());
+    let card_bytes = CARD_BYTES[0].load(Ordering::Relaxed);
+    let Some((reclaim_budget, cold_ms, cold_frames)) = demote_plan(figures, card_bytes, card_cap) else {
+        return 0;
+    };
+    if reclaim_budget == 0 {
+        return 0;
+    }
+
+    struct Candidate {
+        key: (u64, usize),
+        end: u64,
+        old: Arc<Shadow>,
+        used_moment: u64,
+        vram_bytes: u64,
+    }
+
+    let mut candidates: Vec<Candidate> = {
+        let map = buffers();
+        map.iter()
+            .filter_map(|(&key, entry)| {
+                if entry.taken || entry.object.is_some() {
+                    return None;
+                }
+                let old = entry.shadow.as_ref()?;
+                let card = old.card.as_ref()?;
+                if old.owned || old.fed || old.uploaded.is_some() || old.readback.is_some() || old.taken || old.window {
+                    return None;
+                }
+                let used_moment = old.used.load(Ordering::Relaxed);
+                if !crate::host::long_ago(used_moment, cold_ms, cold_frames) {
+                    return None;
+                }
+                if old.writes_pending()
+                    || card.has_dirty.load(Ordering::Acquire)
+                    || card.has_sent.load(Ordering::Acquire)
+                    || crate::host::flights_write(old.start as usize, (old.start + old.len) as usize)
+                {
+                    return None;
+                }
+                let before_opt = card.before.try_lock().ok()?;
+                let has_before = before_opt.is_some();
+                drop(before_opt);
+                // Read-only Card mirrors (`before.is_none()`) have never had shader writes
+                // declared, so title memory matches them. If a buffer has a `before` twin,
+                // demote only when `BUFFERS` is the sole holder (`strong_count == 1`).
+                if has_before && Arc::strong_count(old) != 1 {
+                    return None;
+                }
+                let vram_bytes = card.size + if has_before { card.size } else { 0 };
+                Some(Candidate {
+                    key,
+                    end: entry.end,
+                    old: old.clone(),
+                    used_moment,
+                    vram_bytes,
+                })
+            })
+            .collect()
+    };
+
+    if candidates.is_empty() {
+        return 0;
+    }
+    candidates.sort_by(|a, b| a.used_moment.cmp(&b.used_moment).then_with(|| b.vram_bytes.cmp(&a.vram_bytes)));
+
+    let mut total_freed = 0u64;
+    let mut demoted_count = 0u64;
+    for c in candidates {
+        if total_freed >= reclaim_budget {
+            break;
+        }
+        let Some(mut pc) = mirrored_with(c.old.start, c.old.len, false, false) else {
+            break;
+        };
+        pc.place.spilled_until(frame.saturating_add(DEMOTE_COOLDOWN_FRAMES));
+        let replacement = Arc::new(pc);
+        let retired = {
+            let mut map = buffers_mut();
+            let valid = map.get(&c.key).is_some_and(|e| {
+                e.end == c.end
+                    && !e.taken
+                    && e.object.is_none()
+                    && e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &c.old))
+            }) && c.old.card.as_ref().is_some_and(|card| {
+                !c.old.writes_pending()
+                    && !card.has_dirty.load(Ordering::Acquire)
+                    && !card.has_sent.load(Ordering::Acquire)
+                    && !crate::host::flights_write(c.old.start as usize, (c.old.start + c.old.len) as usize)
+                    && (card.before.try_lock().is_ok_and(|b| b.is_none()) || Arc::strong_count(&c.old) == 2)
+            });
+            if valid {
+                crate::descriptor::stage::changed(c.key.0, c.end);
+                if let Some(entry) = map.get_mut(&c.key) {
+                    entry.shadow = Some(replacement.clone());
+                    Some(c.old)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(old) = retired {
+            crate::cardmem::placeline::note(&replacement);
+            crate::host::retire(old);
+            total_freed += c.vram_bytes;
+            demoted_count += 1;
+        }
+    }
+    if total_freed != 0 {
+        CARD_DEMOTED[0].fetch_add(demoted_count, Ordering::Relaxed);
+        CARD_DEMOTED[1].fetch_add(total_freed, Ordering::Relaxed);
+        tracing::debug!(
+            frame,
+            count = demoted_count,
+            mib = (total_freed as f64) / ((1 << 20) as f64),
+            "card memory: demoted cold Pool::Copies mirrors to system RAM"
+        );
+    }
+    total_freed
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
@@ -2056,14 +2283,21 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(available);
+        let mapped_idle = mapped_window_idle_for(
+            crate::cardmem::figures(),
+            MAPPED[0].load(Ordering::Relaxed),
+            window_mapped_most(),
+            idle_ms,
+        );
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
+                let (ms, frames) = if s.mapped { mapped_idle } else { (idle_ms, IDLE_FRAMES) };
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
                 !s.owned
                     && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, frames)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
@@ -2072,6 +2306,10 @@ pub(crate) fn let_go_idle() {
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+        let mapped_went = gone.iter().filter(|s| s.mapped).count() as u64;
+        if mapped_went != 0 {
+            CARD_DEMOTED[2].fetch_add(mapped_went, Ordering::Relaxed);
+        }
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
@@ -2172,7 +2410,7 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        if self.window || self.card.is_some() {
             crate::host::note_used(&self.used);
         }
     }
@@ -2215,6 +2453,7 @@ impl Shadow {
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
         self.place.asked(ask.who());
+        self.used_again();
         // The layer's card buffer: only held.
         if self.owned {
             self.owned_use(list, address, len, ask);
@@ -2298,6 +2537,7 @@ impl Shadow {
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
         self.place.asked(ask.who());
+        self.used_again();
         if self.owned {
             self.owned_use(list, address, len, ask);
             return;
@@ -4756,6 +4996,7 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
                             copy: std::rc::Rc::new(shadow.clone()),
                         });
                     }
+                    shadow.used_again();
                     note_small(shadow);
                     return Some((shadow.clone(), from, until, entry.end));
                 }
@@ -5243,6 +5484,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
                     _ => {
+                        shadow.used_again();
                         note_small(shadow);
                         return Some(shadow.clone());
                     }
@@ -5459,12 +5701,17 @@ fn host_ram_floor_preserves_promotion_rollback_and_card_budget_fallback() {
     assert_eq!(spilled, Some((42, None)));
 }
 
+fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
+    mirrored_with(start, len, card_only, true)
+}
+
 /// A mirrored copy of the title buffer `[start, start + len)`: a buffer in
 /// the PC's memory of its size on 64 KiB (views ending in the buffer's last
 /// 256 bytes fit; shaders write some buffers, so not upload memory), and,
-/// for a big one with `cards`, a buffer in the card's memory that shaders
-/// see, the one in the PC's memory then the CPU's side ([`card_for`]).
-fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
+/// for a big one with `cards` (when `allow_card` holds), a buffer in the
+/// card's memory that shaders see, the one in the PC's memory then the CPU's
+/// side ([`card_for`]).
+fn mirrored_with(start: u64, len: u64, card_only: bool, allow_card: bool) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
     let mut spilled = false;
@@ -5487,7 +5734,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         card_only,
         crate::host::shadow_ram_ok(),
         make_host,
-        || card_for(size, &mut spilled),
+        || if allow_card { card_for(size, &mut spilled) } else { None },
         || {
             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         },
@@ -5862,12 +6109,12 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let (start, len) = copy.span();
     let replacement = if copy.window {
-        if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
+        if MAPPED[0].load(Ordering::Relaxed) + bytes > window_mapped_most() {
             return false;
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
             return false;
         }
         mirrored(start, len, true)
@@ -6890,5 +7137,45 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn adaptive_card_caps_and_demotion_scale_for_eight_gb_gpus() {
+        use crate::shadow::{
+            CARD_MOST, DEMOTE_PER_FRAME, WINDOW_MAPPED_MOST, card_most_for, demote_plan,
+            mapped_window_idle_for, window_mapped_most_for,
+        };
+        let rtx5060 = crate::cardmem::Figures {
+            budget: 7103 << 20,
+            system: 7103 << 20,
+            used: 6000 << 20,
+        };
+        let rtx4090 = crate::cardmem::Figures {
+            budget: 22 << 30,
+            system: 22 << 30,
+            used: 8 << 30,
+        };
+        // Tight 8 GB card scales both Card copies and mapped windows down cleanly.
+        assert_eq!(card_most_for(Some(rtx5060), None), (7103 << 20) / 14);
+        assert_eq!(window_mapped_most_for(Some(rtx5060), None), (7103 << 20) / 16);
+        assert_eq!(card_most_for(Some(rtx4090), None), CARD_MOST);
+        assert_eq!(window_mapped_most_for(Some(rtx4090), None), WINDOW_MAPPED_MOST);
+        // Explicit overrides take precedence.
+        assert_eq!(card_most_for(Some(rtx5060), Some(768 << 20)), 768 << 20);
+        assert_eq!(window_mapped_most_for(Some(rtx5060), Some(0)), 0);
+
+        // Under target and under cap: no demotion plan.
+        assert_eq!(demote_plan(rtx5060, 400 << 20, 507 << 20), None);
+        // Over target triggers bounded per-frame demotion with 1.5s / 30f cold threshold.
+        let over_target = crate::cardmem::Figures { used: 6950 << 20, ..rtx5060 };
+        assert_eq!(demote_plan(over_target, 900 << 20, 507 << 20), Some((DEMOTE_PER_FRAME, 1_500, 30)));
+        // Over budget triggers faster reclaim up to DEMOTE_OVER_BUDGET_PER_FRAME.
+        let over_budget = crate::cardmem::Figures { used: 7250 << 20, ..rtx5060 };
+        assert!(matches!(demote_plan(over_budget, 900 << 20, 507 << 20), Some((_, 500, 10))));
+
+        // Mapped loose window TTL contracts sharply when over target or over cap.
+        assert_eq!(mapped_window_idle_for(Some(over_target), 400 << 20, 444 << 20, 10_000), (500, 2));
+        assert_eq!(mapped_window_idle_for(Some(rtx5060), 300 << 20, 444 << 20, 10_000), (2_000, 4));
+        assert_eq!(mapped_window_idle_for(Some(rtx4090), 500 << 20, WINDOW_MAPPED_MOST, 10_000), (10_000, 4));
     }
 }
