@@ -79,3 +79,5 @@ See [BUILD_GUIDE.md](BUILD_GUIDE.md) for full toolchain prerequisites, increment
 ## Known Issues & Unverified Checks
 
 See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for verified open bugs, unverified interactive gameplay checks requiring live playtest sessions, and issue-reporting links.
+
+main credits to vodka and their creditors
