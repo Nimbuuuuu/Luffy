@@ -217,7 +217,46 @@ pub fn options() -> Options {
             eprintln!("uw: auto_res: monitor size unknown or out of range; resolution left alone");
         }
     }
+    apply_env_overrides(&mut o);
     o
+}
+
+fn apply_env_overrides(o: &mut Options) {
+    apply_env_with(o, |key| std::env::var(key).ok());
+}
+
+fn apply_env_with(o: &mut Options, get: impl Fn(&str) -> Option<String>) {
+    if let Some(raw) = get("LARP_UW_FOV") {
+        let trimmed = raw.trim();
+        if let Ok(fov) = trimmed.parse::<f64>() {
+            if fov.is_finite() && (0.5..=2.0).contains(&fov) {
+                o.fov = ((fov - 1.0).abs() > 1e-6).then_some(fov);
+            }
+        }
+    }
+    if let Some(raw) = get("LARP_UW_HUD_SCALE") {
+        let trimmed = raw.trim();
+        if let Ok(hud) = trimmed.parse::<f64>() {
+            if hud.is_finite() && (0.8..=2.0).contains(&hud) {
+                o.hud_scale = Some(hud);
+            }
+        }
+    }
+    if let Some(raw) = get("LARP_UW_BORDERLESS") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" | "0" | "no" => o.borderless = Borderless::Off,
+            "fit" | "true" | "1" | "yes" | "on" => o.borderless = Borderless::Fit,
+            "stretch" | "fill" => o.borderless = Borderless::Stretch,
+            _ => {}
+        }
+    }
+    if let Some(raw) = get("LARP_UW_LOADING_ART") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fit" => o.loading_fill = false,
+            "fill" => o.loading_fill = true,
+            _ => {}
+        }
+    }
 }
 
 fn cap_auto_res(w: u32, h: u32, allow_over_4k: bool) -> (u32, u32) {
@@ -383,5 +422,34 @@ mod tests {
         assert!(parse("res_x = 10\nres_y = 10\n").res.is_none(), "out of range");
         assert!(parse("fov_scale = 1\n").fov.is_none(), "1 is no change");
         assert!(parse("fov_scale = 9\n").fov.is_none(), "out of range");
+    }
+
+    #[test]
+    fn env_overrides_apply_valid_values_and_ignore_invalid_ones() {
+        let mut o = parse("res_x = 2560\nres_y = 1440\n");
+        apply_env_with(&mut o, |k| match k {
+            "LARP_UW_FOV" => Some("1.15".into()),
+            "LARP_UW_HUD_SCALE" => Some("0.9".into()),
+            "LARP_UW_BORDERLESS" => Some("stretch".into()),
+            "LARP_UW_LOADING_ART" => Some("fill".into()),
+            _ => None,
+        });
+        assert_eq!(o.fov, Some(1.15));
+        assert_eq!(o.hud_scale, Some(0.9));
+        assert_eq!(o.borderless, Borderless::Stretch);
+        assert!(o.loading_fill);
+
+        // 1.0 clears FOV multiplier and invalid values leave the current setting intact
+        apply_env_with(&mut o, |k| match k {
+            "LARP_UW_FOV" => Some("1.0".into()),
+            "LARP_UW_HUD_SCALE" => Some("0.4".into()),
+            "LARP_UW_BORDERLESS" => Some("bogus".into()),
+            "LARP_UW_LOADING_ART" => Some("fit".into()),
+            _ => None,
+        });
+        assert_eq!(o.fov, None);
+        assert_eq!(o.hud_scale, Some(0.9));
+        assert_eq!(o.borderless, Borderless::Stretch);
+        assert!(!o.loading_fill);
     }
 }
