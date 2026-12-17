@@ -1,3 +1,4 @@
+mod discover;
 mod graphics;
 mod image_cmp;
 mod json;
@@ -72,6 +73,10 @@ enum Cmd {
         #[arg(long)]
         presentmon_csv: Option<PathBuf>,
         #[arg(long)]
+        markers: Option<PathBuf>,
+        #[arg(long)]
+        auto_discover: bool,
+        #[arg(long)]
         reference_profile: Option<PathBuf>,
         #[arg(long)]
         ref_image: Option<PathBuf>,
@@ -90,7 +95,27 @@ enum Cmd {
         #[arg(long)]
         out_dir: Option<PathBuf>,
         #[arg(long)]
+        bundle_dir: Option<PathBuf>,
+        #[arg(long)]
         json: bool,
+    },
+    /// Auto-discover running Luffy runtime PIDs, logs, JSONL telemetry, caches, and PresentMon.
+    Discover {
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        game_dir: Option<PathBuf>,
+        #[arg(long)]
+        runtime_exe: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate importable Xbox Series S/X reference JSON templates or screenshot metadata templates.
+    Template {
+        #[arg(value_enum)]
+        kind: TemplateKind,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Print Xbox Series S/X and Luffy Accuracy/Performance reference profiles.
     Profiles {
@@ -153,6 +178,8 @@ enum Cmd {
         log: Option<PathBuf>,
         #[arg(long)]
         validator_log: Option<PathBuf>,
+        #[arg(long)]
+        markers: Option<PathBuf>,
         #[arg(long, default_value_t = 120)]
         synthetic_frames: usize,
         #[arg(long)]
@@ -175,6 +202,13 @@ enum Cmd {
     Gui,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum TemplateKind {
+    ConsoleS,
+    ConsoleX,
+    ImageMeta,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -189,6 +223,8 @@ fn main() -> Result<()> {
             None,
             None,
             None,
+            false,
+            None,
             None,
             None,
             None,
@@ -196,6 +232,7 @@ fn main() -> Result<()> {
             true,
             false,
             false,
+            None,
             None,
             false,
         ),
@@ -209,6 +246,8 @@ fn main() -> Result<()> {
             log,
             validator_log,
             presentmon_csv,
+            markers,
+            auto_discover,
             reference_profile,
             ref_image,
             capture_image,
@@ -218,6 +257,7 @@ fn main() -> Result<()> {
             matrix,
             execute_matrix,
             out_dir,
+            bundle_dir,
             json,
         }) => run_suite(
             mode.into(),
@@ -229,6 +269,8 @@ fn main() -> Result<()> {
             log,
             validator_log,
             presentmon_csv,
+            markers,
+            auto_discover || matches!(mode, CliMode::Live),
             reference_profile,
             ref_image,
             capture_image,
@@ -238,8 +280,36 @@ fn main() -> Result<()> {
             matrix,
             execute_matrix,
             out_dir,
+            bundle_dir,
             json,
         ),
+        Some(Cmd::Discover { cache_dir, game_dir, runtime_exe, json }) => {
+            let d = discover::discover_environment(
+                cache_dir.as_deref(),
+                runtime_exe.as_deref(),
+                game_dir.as_deref(),
+            );
+            if json {
+                println!("{}", d.to_json().to_pretty());
+            } else {
+                println!("PresentMon   : {:?} ({})", d.presentmon_exe, d.presentmon_kind);
+                println!("Access       : {}", d.presentmon_access_note);
+                println!("Active PID   : {:?} ({:?})", d.active_pid, d.active_process_name);
+                println!("Runtime Log  : {:?}", d.runtime_log);
+                println!("JSONL Log    : {:?}", d.validator_jsonl);
+                println!("Cache Dir    : {:?}", d.cache_dir);
+            }
+            Ok(())
+        }
+        Some(Cmd::Template { kind, out }) => {
+            match kind {
+                TemplateKind::ConsoleS => profiles::write_console_reference_template("series-s", &out)?,
+                TemplateKind::ConsoleX => profiles::write_console_reference_template("series-x", &out)?,
+                TemplateKind::ImageMeta => image_cmp::write_image_meta_template(&out)?,
+            }
+            println!("Generated template: {}", out.display());
+            Ok(())
+        }
         Some(Cmd::Profiles { reference_profile, json }) => {
             let list = profiles::build_profiles(reference_profile.as_deref())?;
             if json {
@@ -365,20 +435,22 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some(Cmd::Perf { presentmon_csv, log, validator_log, synthetic_frames, json }) => {
+        Some(Cmd::Perf { presentmon_csv, log, validator_log, markers, synthetic_frames, json }) => {
+            luffy_gpu_check::set_quiet(json);
             let ctx = GpuCtx::new(false)?;
             let rep = perf::run_all(
                 &ctx,
                 presentmon_csv.as_deref(),
                 log.as_deref(),
                 validator_log.as_deref(),
+                markers.as_deref(),
                 synthetic_frames,
             );
             if json {
                 println!("{}", rep.to_json().to_pretty());
             } else {
                 println!("Status={:?} | Source={} | Bottleneck={}", rep.status, rep.source_kind, rep.bottleneck);
-                println!("Synthetic Queue Submit Avg: {:.3} ms ({} frames)", rep.synthetic_avg_submit_ms, rep.synthetic_queue_frames);
+                println!("Synthetic Queue Sanity: {:.3} ms ({} frames, NOT gameplay FPS)", rep.synthetic_avg_submit_ms, rep.synthetic_queue_frames);
             }
             Ok(())
         }
@@ -416,13 +488,15 @@ fn open_launcher_gui() -> Result<()> {
 fn run_suite(
     mode: ValidatorMode,
     debug_layer: bool,
-    cache_dir: Option<PathBuf>,
+    mut cache_dir: Option<PathBuf>,
     game_dir: Option<PathBuf>,
     shader_replace: Option<PathBuf>,
-    runtime_exe: Option<PathBuf>,
-    log: Option<PathBuf>,
-    validator_log: Option<PathBuf>,
+    mut runtime_exe: Option<PathBuf>,
+    mut log: Option<PathBuf>,
+    mut validator_log: Option<PathBuf>,
     presentmon_csv: Option<PathBuf>,
+    markers: Option<PathBuf>,
+    auto_discover: bool,
     reference_profile: Option<PathBuf>,
     ref_image: Option<PathBuf>,
     capture_image: Option<PathBuf>,
@@ -432,8 +506,21 @@ fn run_suite(
     include_matrix: bool,
     execute_matrix: bool,
     out_dir: Option<PathBuf>,
+    bundle_dir: Option<PathBuf>,
     json_stdout: bool,
 ) -> Result<()> {
+    luffy_gpu_check::set_quiet(json_stdout);
+    if auto_discover {
+        let disc = discover::discover_environment(
+            cache_dir.as_deref(),
+            runtime_exe.as_deref(),
+            game_dir.as_deref(),
+        );
+        if cache_dir.is_none() { cache_dir = disc.cache_dir; }
+        if runtime_exe.is_none() { runtime_exe = disc.runtime_exe; }
+        if log.is_none() { log = disc.runtime_log; }
+        if validator_log.is_none() { validator_log = disc.validator_jsonl; }
+    }
     let ctx = GpuCtx::new(debug_layer)?;
     let mut settings_map = BTreeMap::new();
     settings_map.insert("mode".into(), mode.as_str().into());
@@ -442,6 +529,8 @@ fn run_suite(
     settings_map.insert("ray_tracing_requested".into(), "true (hardware)".into());
     if let Some(c) = &cache_dir { settings_map.insert("cache_dir".into(), c.display().to_string()); }
     if let Some(g) = &game_dir { settings_map.insert("game_dir".into(), g.display().to_string()); }
+    if let Some(pm) = &presentmon_csv { settings_map.insert("presentmon_csv".into(), pm.display().to_string()); }
+    if let Some(vj) = &validator_log { settings_map.insert("validator_jsonl".into(), vj.display().to_string()); }
 
     let host = report::collect_provenance(&ctx, debug_layer, settings_map);
     let profiles = profiles::build_profiles(reference_profile.as_deref())?;
@@ -454,7 +543,7 @@ fn run_suite(
     });
 
     let graphics = graphics::run_all(&ctx, shader_replace.as_deref(), cap_loaded.as_ref());
-    let ray_tracing = rt_validator::run_all(&ctx, true, log.as_deref());
+    let mut ray_tracing = rt_validator::run_all(&ctx, true, log.as_deref());
     let pipelines = pipelines::run_all(
         &ctx,
         cache_dir.as_deref(),
@@ -463,13 +552,33 @@ fn run_suite(
         bench_pipelines,
     );
     let memory = memory::run_all(&ctx, log.as_deref(), validator_log.as_deref());
-    let performance = perf::run_all(
+    let mut performance = perf::run_all(
         &ctx,
         presentmon_csv.as_deref(),
         log.as_deref(),
         validator_log.as_deref(),
+        markers.as_deref(),
         60,
     );
+    perf::enrich_bottlenecks_with_context(&mut performance, &memory, &pipelines);
+
+    let rt_live_passes: Vec<_> = performance.gpu_passes.iter().filter(|p| p.is_rt).collect();
+    if !rt_live_passes.is_empty() {
+        let rt_sum: f64 = rt_live_passes.iter().map(|p| p.avg_ms).sum();
+        ray_tracing.live_runtime_rt_status = model::TestStatus::Pass;
+        ray_tracing.live_runtime_detail = format!(
+            "Observed {} live runtime RT/BVH passes in cardzones timestamps ({rt_sum:.2} ms/frame).",
+            rt_live_passes.len()
+        );
+        for rp in rt_live_passes {
+            ray_tracing.pass_timings.push(model::RtPassTiming {
+                pass: format!("Live GPU: {}", rp.name),
+                duration_ms: rp.avg_ms,
+                status: model::TestStatus::Pass,
+                detail: format!("{} queue, {:.1} stretches/f", rp.queue, rp.stretches_per_frame),
+            });
+        }
+    }
 
     let image_comparison = if let (Some(ri), Some(ci)) = (&ref_image, &capture_image) {
         let hm = out_dir.as_ref().map(|d| d.join("heatmap-diff.png"));
@@ -524,12 +633,36 @@ fn run_suite(
         untested_areas: untested,
     };
 
-    if let Some(dir) = out_dir {
-        let (jp, cp, hp) = report::write_all_formats(&rep, &dir, &run_id)?;
+    if let Some(dir) = &out_dir {
+        let (jp, cp, hp) = report::write_all_formats(&rep, dir, &run_id)?;
+        let auto_bundle = bundle_dir
+            .clone()
+            .unwrap_or_else(|| dir.join(format!("luffy-bundle-{ts}")));
+        let bpath = report::export_diagnostic_bundle(
+            &rep,
+            &auto_bundle,
+            presentmon_csv.as_deref(),
+            validator_log.as_deref(),
+            log.as_deref(),
+            markers.as_deref(),
+        )?;
         if !json_stdout {
-            println!("Saved JSON : {}", jp.display());
-            println!("Saved CSV  : {}", cp.display());
-            println!("Saved HTML : {}", hp.display());
+            println!("Saved JSON   : {}", jp.display());
+            println!("Saved CSV    : {}", cp.display());
+            println!("Saved HTML   : {}", hp.display());
+            println!("Diag Bundle  : {}", bpath.display());
+        }
+    } else if let Some(bdir) = bundle_dir {
+        let bpath = report::export_diagnostic_bundle(
+            &rep,
+            &bdir,
+            presentmon_csv.as_deref(),
+            validator_log.as_deref(),
+            log.as_deref(),
+            markers.as_deref(),
+        )?;
+        if !json_stdout {
+            println!("Diag Bundle  : {}", bpath.display());
         }
     }
 
@@ -562,7 +695,10 @@ fn run_suite(
             rep.performance.bottleneck
         );
     }
-    if rep.graphics.failed > 0 || (rep.ray_tracing.rt_supported && !rep.ray_tracing.rt_output_validated) {
+    if rep.graphics.failed > 0
+        || (rep.ray_tracing.rt_supported && !rep.ray_tracing.rt_output_validated)
+        || rep.performance.status == model::TestStatus::Fail
+    {
         anyhow::bail!("One or more validator checks failed");
     }
     Ok(())
@@ -587,6 +723,8 @@ mod tests {
             None,
             None,
             None,
+            false,
+            None,
             None,
             None,
             None,
@@ -595,6 +733,7 @@ mod tests {
             true,
             false,
             Some(dir.clone()),
+            None,
             true,
         )
         .unwrap();
@@ -606,6 +745,7 @@ mod tests {
         assert!(files.iter().any(|p| p.extension().is_some_and(|e| e == "json")));
         assert!(files.iter().any(|p| p.extension().is_some_and(|e| e == "csv")));
         assert!(files.iter().any(|p| p.extension().is_some_and(|e| e == "html")));
+        assert!(files.iter().any(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("luffy-bundle-"))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

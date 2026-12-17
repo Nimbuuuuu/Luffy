@@ -82,6 +82,15 @@ fn look_locked() -> bool {
     BLOCK_LOCKED.load(Ordering::Acquire) || MENU_LOCKED.load(Ordering::Acquire)
 }
 
+#[inline]
+pub(crate) fn state_flags() -> (bool, bool, bool) {
+    (
+        MENU_LOCKED.load(Ordering::Relaxed),
+        BLOCK_LOCKED.load(Ordering::Relaxed),
+        VEHICLE.load(Ordering::Relaxed),
+    )
+}
+
 /// Live telemetry counters (lock-free reads for expanded F9 overlay & F10 status).
 static LAST_GPU_US: AtomicU32 = AtomicU32::new(0);
 static LAST_AGE_MS_X10: AtomicU32 = AtomicU32::new(0);

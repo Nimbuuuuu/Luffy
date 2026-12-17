@@ -14925,6 +14925,7 @@ struct Meter {
     back_copies: HitchCopies,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    last_validator_state: &'static str,
     plots: Plots,
 }
 
@@ -14943,6 +14944,7 @@ impl Meter {
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
             caption: None,
+            last_validator_state: "",
             plots: Plots::new(),
         }
     }
@@ -14989,7 +14991,8 @@ impl Meter {
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
-        let [copies, back] = if thresh != 0 {
+        let val_on = crate::validator::enabled();
+        let [copies, back] = if thresh != 0 || val_on {
             [
                 self.prep_copies.sample(PREPARING.each_ref().map(|v| v.load(Ordering::Relaxed))),
                 self.back_copies.sample(COPY_BACK.each_ref().map(|v| v.load(Ordering::Relaxed))),
@@ -15000,6 +15003,54 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            if val_on {
+                let startup_active = crate::pipeline::startup_active();
+                let making_now = crate::pipeline::making();
+                let (menu_locked, block_locked, vehicle) = crate::framewarp::state_flags();
+                let state = if startup_active {
+                    "startup"
+                } else if menu_locked {
+                    "menus"
+                } else if frame_draws <= 16 && making_now > 0 {
+                    "pipeline_compilation"
+                } else if frame_draws <= 16 {
+                    "loading_screens"
+                } else if block_locked {
+                    "cutscenes"
+                } else if vehicle {
+                    "driving"
+                } else {
+                    "world_gameplay"
+                };
+                if self.last_validator_state != state {
+                    self.last_validator_state = state;
+                    crate::validator::emit_state_marker(state, "runtime_auto");
+                }
+                let us_to_ms = |u: u64| u as f64 / 1e3;
+                crate::validator::emit_frame_sample(&crate::validator::FrameSampleData {
+                    dt_ms: f64::from(dt_us) / 1e3,
+                    present_ms: us_to_ms(h_us[HITCH_PRESENT]),
+                    dlssfg_ms: us_to_ms(h_us[HITCH_DLSSFG]),
+                    prep_ms: us_to_ms(h_us[HITCH_PREP]),
+                    pre_prep_ms: us_to_ms(h_us[HITCH_PRE_PREP]),
+                    gpu_wait_ms: us_to_ms(h_us[HITCH_GPU_WAIT]),
+                    thin_wait_ms: us_to_ms(h_us[HITCH_THIN_WAIT]),
+                    reflex_ms: us_to_ms(h_us[HITCH_REFLEX]),
+                    frame_wait_ms: us_to_ms(h_us[HITCH_FRAME_WAIT]),
+                    heapfeed_ms: us_to_ms(h_us[HITCH_HEAPFEED]),
+                    pso_wait_ms: us_to_ms(h_us[HITCH_PSO_WAIT]),
+                    copies_ms: us_to_ms(copies[0]),
+                    copyback_ms: us_to_ms(back[0]),
+                    draws: frame_draws,
+                    making: making_now,
+                    startup_active,
+                    menu_locked,
+                    block_locked,
+                    vehicle,
+                    fg_each: crate::dlssfg::generated_each(),
+                    state,
+                });
+            }
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
@@ -15054,7 +15105,7 @@ impl Meter {
         });
         let prep = PREPARING.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         let back = COPY_BACK.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
-        if thresh != 0 {
+        if thresh != 0 || crate::validator::enabled() {
             self.prep_copies.drained(prep);
             self.back_copies.drained(back);
         }

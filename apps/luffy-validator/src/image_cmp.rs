@@ -25,9 +25,15 @@ pub struct RgbaImage {
 #[allow(dead_code)]
 pub struct CaptureMetadata {
     pub camera: Option<String>,
+    pub position: Option<String>,
+    pub rotation: Option<String>,
+    pub fov: Option<String>,
     pub scene: Option<String>,
+    pub time_of_day: Option<String>,
     pub lighting: Option<String>,
     pub weather: Option<String>,
+    pub profile: Option<String>,
+    pub reconstruction: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
@@ -222,14 +228,44 @@ pub fn load_metadata(sidecar: Option<&Path>, image_path: &Path) -> Option<Captur
     let target = sidecar.filter(|p| p.is_file()).unwrap_or(&auto);
     let text = std::fs::read_to_string(target).ok()?;
     let json = Json::parse(&text).ok()?;
+    let s = |k: &str| json.get(k).and_then(Json::as_str).map(ToOwned::to_owned);
     Some(CaptureMetadata {
-        camera: json.get("camera").and_then(Json::as_str).map(ToOwned::to_owned),
-        scene: json.get("scene").and_then(Json::as_str).map(ToOwned::to_owned),
-        lighting: json.get("lighting").and_then(Json::as_str).map(ToOwned::to_owned),
-        weather: json.get("weather").and_then(Json::as_str).map(ToOwned::to_owned),
+        camera: s("camera"),
+        position: s("position"),
+        rotation: s("rotation"),
+        fov: s("fov"),
+        scene: s("scene"),
+        time_of_day: s("timeOfDay").or_else(|| s("time_of_day")),
+        lighting: s("lighting"),
+        weather: s("weather"),
+        profile: s("profile"),
+        reconstruction: s("reconstruction"),
         width: json.get("width").and_then(Json::as_u64).map(|v| v as u32),
         height: json.get("height").and_then(Json::as_u64).map(|v| v as u32),
     })
+}
+
+pub fn write_image_meta_template(out_path: &Path) -> Result<()> {
+    let tpl = Json::obj(vec![
+        ("_instructions", Json::Str("Save alongside screenshot as <image>.png.meta.json with exact capture coordinates before comparison.".into())),
+        ("scene", Json::Str("vice_beach_boardwalk".into())),
+        ("profile", Json::Str("series-s | series-x".into())),
+        ("reconstruction", Json::Str("title_taau | native".into())),
+        ("camera", Json::Str("fixed_benchmark_cam_01".into())),
+        ("position", Json::Str("x=0.0,y=0.0,z=0.0".into())),
+        ("rotation", Json::Str("pitch=0.0,yaw=0.0,roll=0.0".into())),
+        ("fov", Json::Str("default".into())),
+        ("timeOfDay", Json::Str("12:00".into())),
+        ("lighting", Json::Str("clear_daylight".into())),
+        ("weather", Json::Str("clear".into())),
+        ("width", Json::Num(1920.0)),
+        ("height", Json::Num(1080.0)),
+    ]);
+    if let Some(parent) = out_path.parent() && !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, tpl.to_pretty())?;
+    Ok(())
 }
 
 pub fn compare_images(
@@ -256,9 +292,15 @@ pub fn compare_images(
     if let (Some(rm), Some(cm)) = (ref_meta, cap_meta) {
         for (field, rv, cv) in [
             ("camera", &rm.camera, &cm.camera),
+            ("position", &rm.position, &cm.position),
+            ("rotation", &rm.rotation, &cm.rotation),
+            ("fov", &rm.fov, &cm.fov),
             ("scene", &rm.scene, &cm.scene),
+            ("timeOfDay", &rm.time_of_day, &cm.time_of_day),
             ("lighting", &rm.lighting, &cm.lighting),
             ("weather", &rm.weather, &cm.weather),
+            ("profile", &rm.profile, &cm.profile),
+            ("reconstruction", &rm.reconstruction, &cm.reconstruction),
         ] {
             if let (Some(a), Some(b)) = (rv, cv)
                 && a.trim() != b.trim()

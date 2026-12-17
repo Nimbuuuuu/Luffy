@@ -21,7 +21,8 @@ impl ValidatorMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provenance {
-    Verified,
+    VerifiedConsoleMeasurement,
+    LuffyRuntimeSetting,
     Inferred,
     Unknown,
 }
@@ -29,7 +30,8 @@ pub enum Provenance {
 impl Provenance {
     pub fn as_str(self) -> &'static str {
         match self {
-            Provenance::Verified => "verified",
+            Provenance::VerifiedConsoleMeasurement => "verified_console_measurement",
+            Provenance::LuffyRuntimeSetting => "luffy_runtime_setting",
             Provenance::Inferred => "inferred",
             Provenance::Unknown => "unknown",
         }
@@ -38,7 +40,8 @@ impl Provenance {
     #[allow(dead_code)]
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "verified" => Provenance::Verified,
+            "verified_console_measurement" | "verified" => Provenance::VerifiedConsoleMeasurement,
+            "luffy_runtime_setting" | "luffy_setting" => Provenance::LuffyRuntimeSetting,
             "inferred" => Provenance::Inferred,
             _ => Provenance::Unknown,
         }
@@ -466,16 +469,144 @@ impl ToolAvailability {
 }
 
 #[derive(Debug, Clone)]
-pub struct PerformanceReport {
-    pub source_kind: String,
-    pub status: TestStatus,
+pub struct PresentMonValidation {
+    pub valid: bool,
+    pub schema_version: String,
+    pub selected_process: Option<String>,
+    pub selected_pid: Option<u64>,
+    pub selected_swapchain: Option<String>,
+    pub swapchains_seen: Vec<String>,
+    pub dropped_frames: usize,
+    pub generated_frames_excluded: usize,
+    pub warnings: Vec<String>,
+}
+
+impl PresentMonValidation {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("valid", Json::Bool(self.valid)),
+            ("schemaVersion", Json::Str(self.schema_version.clone())),
+            ("selectedProcess", opt_str(&self.selected_process)),
+            ("selectedPid", opt_u64(self.selected_pid)),
+            ("selectedSwapchain", opt_str(&self.selected_swapchain)),
+            (
+                "swapchainsSeen",
+                Json::Arr(self.swapchains_seen.iter().cloned().map(Json::Str).collect()),
+            ),
+            ("droppedFrames", Json::Num(self.dropped_frames as f64)),
+            ("generatedFramesExcluded", Json::Num(self.generated_frames_excluded as f64)),
+            (
+                "warnings",
+                Json::Arr(self.warnings.iter().cloned().map(Json::Str).collect()),
+            ),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CategoryPerfSummary {
+    pub category: String,
+    pub exclude_from_world: bool,
     pub sample_count: usize,
+    pub is_per_frame: bool,
     pub rendered_fps: Option<f64>,
+    pub presented_fps: Option<f64>,
     pub displayed_fps: Option<f64>,
     pub generated_fps: Option<f64>,
     pub avg_frame_ms: Option<f64>,
     pub cpu_frame_ms: Option<f64>,
     pub gpu_frame_ms: Option<f64>,
+    pub low_1_pct_fps: Option<f64>,
+    pub p95_frame_ms: Option<f64>,
+    pub p99_frame_ms: Option<f64>,
+    pub over_33_33_ms_pct: Option<f64>,
+}
+
+impl CategoryPerfSummary {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("category", Json::Str(self.category.clone())),
+            ("excludeFromWorld", Json::Bool(self.exclude_from_world)),
+            ("sampleCount", Json::Num(self.sample_count as f64)),
+            ("isPerFrame", Json::Bool(self.is_per_frame)),
+            ("renderedFps", opt_f64(self.rendered_fps)),
+            ("presentedFps", opt_f64(self.presented_fps)),
+            ("displayedFps", opt_f64(self.displayed_fps)),
+            ("generatedFps", opt_f64(self.generated_fps)),
+            ("avgFrameMs", opt_f64(self.avg_frame_ms)),
+            ("cpuFrameMs", opt_f64(self.cpu_frame_ms)),
+            ("gpuFrameMs", opt_f64(self.gpu_frame_ms)),
+            ("low1PctFps", opt_f64(self.low_1_pct_fps)),
+            ("p95FrameMs", opt_f64(self.p95_frame_ms)),
+            ("p99FrameMs", opt_f64(self.p99_frame_ms)),
+            ("over3333MsPct", opt_f64(self.over_33_33_ms_pct)),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuPassTiming {
+    pub name: String,
+    pub queue: String,
+    pub avg_ms: f64,
+    pub stretches_per_frame: f64,
+    pub longest_ms: f64,
+    pub is_rt: bool,
+}
+
+impl GpuPassTiming {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("name", Json::Str(self.name.clone())),
+            ("queue", Json::Str(self.queue.clone())),
+            ("avgMs", Json::Num(self.avg_ms)),
+            ("stretchesPerFrame", Json::Num(self.stretches_per_frame)),
+            ("longestMs", Json::Num(self.longest_ms)),
+            ("isRt", Json::Bool(self.is_rt)),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BottleneckEntry {
+    pub rank: usize,
+    pub category: String,
+    pub measured_ms: f64,
+    pub pct_of_33ms_budget: f64,
+    pub evidence: String,
+    pub explanation: String,
+}
+
+impl BottleneckEntry {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("rank", Json::Num(self.rank as f64)),
+            ("category", Json::Str(self.category.clone())),
+            ("measuredMs", Json::Num(self.measured_ms)),
+            ("pctOf33msBudget", Json::Num(self.pct_of_33ms_budget)),
+            ("evidence", Json::Str(self.evidence.clone())),
+            ("explanation", Json::Str(self.explanation.clone())),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PerformanceReport {
+    pub source_kind: String,
+    pub status: TestStatus,
+    pub is_per_frame: bool,
+    pub sample_count: usize,
+    pub rendered_fps: Option<f64>,
+    pub presented_fps: Option<f64>,
+    pub displayed_fps: Option<f64>,
+    pub generated_fps: Option<f64>,
+    pub avg_frame_ms: Option<f64>,
+    pub cpu_frame_ms: Option<f64>,
+    pub cpu_prep_ms: Option<f64>,
+    pub gpu_frame_ms: Option<f64>,
+    pub gpu_busy_ms: Option<f64>,
+    pub gpu_wait_ms: Option<f64>,
+    pub frame_wait_ms: Option<f64>,
     pub low_1_pct_fps: Option<f64>,
     pub low_01_pct_fps: Option<f64>,
     pub p95_frame_ms: Option<f64>,
@@ -487,6 +618,12 @@ pub struct PerformanceReport {
     pub rt_pass_ms: Option<f64>,
     pub present_sync_ms: Option<f64>,
     pub bottleneck: String,
+    pub world_low_fps_diagnosis: String,
+    pub presentmon_validation: Option<PresentMonValidation>,
+    pub categories: Vec<CategoryPerfSummary>,
+    pub world_only_summary: Option<CategoryPerfSummary>,
+    pub gpu_passes: Vec<GpuPassTiming>,
+    pub ranked_bottlenecks: Vec<BottleneckEntry>,
     pub synthetic_queue_frames: usize,
     pub synthetic_avg_submit_ms: f64,
     pub tools: Vec<ToolAvailability>,
@@ -498,13 +635,19 @@ impl PerformanceReport {
         Json::obj(vec![
             ("sourceKind", Json::Str(self.source_kind.clone())),
             ("status", Json::Str(self.status.as_str().into())),
+            ("isPerFrame", Json::Bool(self.is_per_frame)),
             ("sampleCount", Json::Num(self.sample_count as f64)),
             ("renderedFps", opt_f64(self.rendered_fps)),
+            ("presentedFps", opt_f64(self.presented_fps)),
             ("displayedFps", opt_f64(self.displayed_fps)),
             ("generatedFps", opt_f64(self.generated_fps)),
             ("avgFrameMs", opt_f64(self.avg_frame_ms)),
             ("cpuFrameMs", opt_f64(self.cpu_frame_ms)),
+            ("cpuPrepMs", opt_f64(self.cpu_prep_ms)),
             ("gpuFrameMs", opt_f64(self.gpu_frame_ms)),
+            ("gpuBusyMs", opt_f64(self.gpu_busy_ms)),
+            ("gpuWaitMs", opt_f64(self.gpu_wait_ms)),
+            ("frameWaitMs", opt_f64(self.frame_wait_ms)),
             ("low1PctFps", opt_f64(self.low_1_pct_fps)),
             ("low01PctFps", opt_f64(self.low_01_pct_fps)),
             ("p95FrameMs", opt_f64(self.p95_frame_ms)),
@@ -516,8 +659,41 @@ impl PerformanceReport {
             ("rtPassMs", opt_f64(self.rt_pass_ms)),
             ("presentSyncMs", opt_f64(self.present_sync_ms)),
             ("bottleneck", Json::Str(self.bottleneck.clone())),
+            ("worldLowFpsDiagnosis", Json::Str(self.world_low_fps_diagnosis.clone())),
+            (
+                "presentmonValidation",
+                self.presentmon_validation
+                    .as_ref()
+                    .map_or(Json::Null, PresentMonValidation::to_json),
+            ),
+            (
+                "categories",
+                Json::Arr(self.categories.iter().map(CategoryPerfSummary::to_json).collect()),
+            ),
+            (
+                "worldOnlySummary",
+                self.world_only_summary
+                    .as_ref()
+                    .map_or(Json::Null, CategoryPerfSummary::to_json),
+            ),
+            (
+                "gpuPasses",
+                Json::Arr(self.gpu_passes.iter().map(GpuPassTiming::to_json).collect()),
+            ),
+            (
+                "rankedBottlenecks",
+                Json::Arr(self.ranked_bottlenecks.iter().map(BottleneckEntry::to_json).collect()),
+            ),
             ("syntheticQueueFrames", Json::Num(self.synthetic_queue_frames as f64)),
             ("syntheticAvgSubmitMs", Json::Num(self.synthetic_avg_submit_ms)),
+            (
+                "syntheticHardwareSanity",
+                Json::obj(vec![
+                    ("note", Json::Str("Empty D3D12 queue+fence sanity test only — NOT gameplay FPS".into())),
+                    ("frames", Json::Num(self.synthetic_queue_frames as f64)),
+                    ("avgSubmitMs", Json::Num(self.synthetic_avg_submit_ms)),
+                ]),
+            ),
             (
                 "tools",
                 Json::Arr(self.tools.iter().map(ToolAvailability::to_json).collect()),

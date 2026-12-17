@@ -41,7 +41,7 @@ pub fn run_pipeline_benchmark(ctx: &GpuCtx) -> Result<()> {
         shaders.push(ctx.compile_hlsl(&src, "cs_6_6", &["-O3"])?);
     }
     let dxc_ms = t_dxc.elapsed().as_secs_f64() * 1000.0;
-    println!(
+    crate::outln!(
         "[BENCH] DXC pre-compiled {N} cs_6_6 shaders in {dxc_ms:.1} ms ({:.1} shaders/s)",
         N as f64 / (dxc_ms / 1000.0)
     );
@@ -93,7 +93,7 @@ pub fn run_pipeline_benchmark(ctx: &GpuCtx) -> Result<()> {
         })?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let mem1 = ctx.memory_snapshot()?;
-        println!(
+        crate::outln!(
             "[BENCH] Cold PSO ({workers}w): {N} PSOs in {elapsed_ms:.2} ms ({:.1} PSOs/s), RAM delta {:+.2} MiB",
             N as f64 / (elapsed_ms / 1000.0),
             mem1.private_commit_mb - mem0.private_commit_mb
@@ -147,7 +147,7 @@ pub fn run_pipeline_benchmark(ctx: &GpuCtx) -> Result<()> {
             Ok(())
         })?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        println!(
+        crate::outln!(
             "[BENCH] Warm PSO ({workers}w): {N} PSOs loaded in {elapsed_ms:.2} ms ({:.1} PSOs/s, blob={} KiB)",
             N as f64 / (elapsed_ms / 1000.0),
             blob.len() >> 10
@@ -185,7 +185,7 @@ pub fn run_vram_stress(ctx: &GpuCtx) -> Result<()> {
     if after.vram_used_mb > peak.vram_used_mb + 32.0 {
         bail!("VRAM did not release after fence-gated drop");
     }
-    println!(
+    crate::outln!(
         "[PASS] vram_residency_stress ({}x{} MiB = {} MiB in {:.1} ms): budget={:.0} MiB, \
          base={:.1} MiB -> peak={:.1} MiB -> after_drop={:.1} MiB (shared={:.1} MiB, ws={:.1} MiB, private={:.1} MiB)",
         chunks,

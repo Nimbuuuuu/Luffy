@@ -298,8 +298,7 @@ pub(crate) fn report(frames: f64) {
 
 /// The title's programs that walk structures (`image_bvh*`): larp hash,
 /// name.
-#[cfg(feature = "diagnostics")]
-const WALKERS: [(&str, &str); 13] = [
+pub(crate) const WALKERS: [(&str, &str); 13] = [
     ("0873f80dd84a3c5c", "RaytraceShadows_Mixed"),
     ("17829ac71aab4e8d", "RTDistantShadowTraceTemporalUpsample4X32_Tiled"),
     ("32ed072b9f845048", "LaserLightShadowRaytracing"),

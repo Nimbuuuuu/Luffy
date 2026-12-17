@@ -37,6 +37,19 @@ export interface ValidatorRunStatus {
   failed: boolean
 }
 
+export interface CaptureStatusEvent {
+  capturing: boolean
+  guided: boolean
+  phase: string
+  remainingSecs: number
+  elapsedSecs: number
+  presentmonActive: boolean
+  captureDir: string
+  jsonlPath: string
+  csvPath: string
+  message: string
+}
+
 export interface ReportEntry {
   name: string
   path: string
@@ -45,16 +58,29 @@ export interface ReportEntry {
   modifiedEpoch: number
 }
 
-// Validator state kept cleanly isolated so normal gameplay tabs stay lightweight.
 const st = {
   page: 'overview' as ValidatorPage,
-  mode: 'standalone' as 'standalone' | 'live' | 'reference',
+  mode: 'live' as 'standalone' | 'live' | 'reference',
   debugLayer: false,
   benchPipelines: true,
-  includeMatrix: false,
+  includeMatrix: true,
+  elevatePresentmon: true,
+  guidedScene: 'all_120s' as 'all_120s' | 'walking' | 'driving' | 'combat' | 'dense_world',
+  benchResolution: '' as '' | '1280x720' | '1920x1080' | '2560x1440' | '3840x2160',
+  benchRt: 'hardware' as 'hardware' | 'off',
+  benchReconstruction: '' as '' | 'native' | 'title_taau' | 'dlss_quality' | 'dlss_balanced' | 'dlss_performance',
+  capturing: false,
+  captureGuided: false,
+  capturePhase: 'idle',
+  captureRemainingSecs: 0,
+  captureElapsedSecs: 0,
+  capturePresentmonActive: false,
+  captureMsg: '',
+  discovery: null as any,
   logPath: '',
   validatorLogPath: '',
   presentmonCsv: '',
+  markersPath: '',
   refProfilePath: '',
   refImage: '',
   capImage: '',
@@ -63,7 +89,7 @@ const st = {
   baselineJson: '',
   candidateJson: '',
   active: false,
-  statusMsg: 'Ready to run Luffy Accuracy & Performance Validator.',
+  statusMsg: 'Ready — auto-discovery armed for Luffy runtime, caches & PresentMon.',
   reportPath: '' as string,
   report: null as any,
   profiles: null as any[] | null,
@@ -78,7 +104,7 @@ const st = {
 }
 
 export function isValidatorActive(): boolean {
-  return st.active
+  return st.active || st.capturing
 }
 
 export function onValidatorStatusEvent(payload: ValidatorRunStatus, refreshUi: () => void, showNotice: (msg: string, err?: boolean) => void): void {
@@ -90,31 +116,56 @@ export function onValidatorStatusEvent(payload: ValidatorRunStatus, refreshUi: (
       st.report = JSON.parse(payload.reportJson)
       if (st.report?.profiles) st.profiles = st.report.profiles
     } catch {
-      // Keep previous report if stdout wasn't pure JSON
+      // Ignore non-JSON stdout
     }
   }
   if (!payload.active && payload.failed) {
     showNotice(payload.message, true)
   } else if (!payload.active && payload.reportJson) {
-    showNotice('Validation run complete.')
+    showNotice('Validation complete.')
   }
   void refreshValidatorReports(refreshUi)
   refreshUi()
 }
 
+export function onValidatorCaptureEvent(payload: CaptureStatusEvent, refreshUi: () => void, showNotice: (msg: string, err?: boolean) => void): void {
+  st.capturing = payload.capturing
+  st.captureGuided = payload.guided
+  st.capturePhase = payload.phase
+  st.captureRemainingSecs = payload.remainingSecs
+  st.captureElapsedSecs = payload.elapsedSecs
+  st.capturePresentmonActive = payload.presentmonActive
+  st.captureMsg = payload.message
+  if (!payload.capturing && payload.jsonlPath) {
+    st.validatorLogPath = payload.jsonlPath
+  }
+  if (!payload.capturing && payload.csvPath) {
+    st.presentmonCsv = payload.csvPath
+  }
+  if (!payload.capturing && payload.phase === 'analyzing') {
+    showNotice(payload.message)
+  }
+  refreshUi()
+}
+
 export async function ensureValidatorLoaded(cfg: Config, refreshUi: () => void): Promise<void> {
-  if (st.initialized) return
+  if (st.initialized) {
+    await refreshDiscovery(cfg, refreshUi)
+    return
+  }
   st.initialized = true
   try {
-    const [profiles, reports] = await Promise.all([
+    const [profiles, reports, disc] = await Promise.all([
       invoke<any[]>('validator_profiles', {
         larpExe: cfg.paths.larpExe || '',
         referenceProfile: st.refProfilePath || null,
       }).catch(() => null),
       invoke<ReportEntry[]>('validator_list_reports').catch(() => []),
+      invoke<any>('validator_auto_discover', { config: cfg }).catch(() => null),
     ])
     if (profiles) st.profiles = profiles
     st.reports = reports
+    if (disc) st.discovery = disc
     if (!st.report) {
       const latestJson = reports.find(r => r.kind === 'json' && r.name.startsWith('luffy-val-'))
       if (latestJson) {
@@ -128,7 +179,16 @@ export async function ensureValidatorLoaded(cfg: Config, refreshUi: () => void):
       }
     }
   } catch {
-    // Allow page to open cleanly even before validator binary is invoked
+    // Render cleanly even if binaries aren't built yet
+  }
+  refreshUi()
+}
+
+async function refreshDiscovery(cfg: Config, refreshUi: () => void): Promise<void> {
+  try {
+    st.discovery = await invoke<any>('validator_auto_discover', { config: cfg })
+  } catch {
+    // Keep last discovery
   }
   refreshUi()
 }
@@ -144,7 +204,12 @@ async function refreshValidatorReports(refreshUi: () => void): Promise<void> {
 
 function badge(status: string): string {
   const s = (status || 'unknown').toLowerCase()
-  return `<span class="val-badge ${esc(s)}">${esc(status)}</span>`
+  const label = s === 'verified_console_measurement'
+    ? 'verified console'
+    : s === 'luffy_runtime_setting'
+      ? 'luffy setting'
+      : status
+  return `<span class="val-badge ${esc(s)}">${esc(label)}</span>`
 }
 
 function fmtOpt(val: number | null | undefined, suffix = '', digits = 2): string {
@@ -175,24 +240,48 @@ export function renderValidator(cfg: Config): string {
     <div class="val-shell">
       <div class="val-toolbar">
         <div class="val-toolbar-group">
-          <button type="button" class="btn primary sm" data-val-action="start"${st.active ? ' disabled' : ''}>
-            ${icons.play}<span>${st.active ? 'Running…' : 'Start Test'}</span>
+          ${st.capturing ? `
+          <button type="button" class="btn primary sm" data-val-action="stop-capture">
+            ${icons.stop}<span>Stop Capture &amp; Analyze</span>
+          </button>` : `
+          <button type="button" class="btn primary sm" data-val-action="start-capture"${st.active ? ' disabled' : ''}>
+            ${icons.play}<span>Start Auto Capture</span>
+          </button>
+          <button type="button" class="btn sm" data-val-action="start-guided-120"${st.active ? ' disabled' : ''}>
+            ${icons.spark}<span>Guided 120s Benchmark</span>
+          </button>`}
+          <button type="button" class="btn sm" data-val-action="start"${st.active || st.capturing ? ' disabled' : ''}>
+            ${icons.check}<span>${st.active ? 'Validating…' : 'Run Validator'}</span>
           </button>
           <button type="button" class="btn sm" data-val-action="stop"${!st.active ? ' disabled' : ''}>
             ${icons.stop}<span>Stop Test</span>
           </button>
-          <button type="button" class="btn sm" data-val-action="export-report"${!st.reportPath ? ' disabled' : ''}>
-            ${icons.download}<span>Export Report</span>
+          <button type="button" class="btn sm" data-val-action="export-bundle">
+            ${icons.download}<span>Export Diagnostic Bundle (.zip)</span>
           </button>
           <button type="button" class="btn sm" data-val-page="compare">
             ${icons.refresh}<span>Compare Builds</span>
           </button>
         </div>
         <span class="readiness-pill">
-          <span class="dot ${st.active ? 'live' : st.report ? (st.report.graphics?.failed > 0 ? 'warn' : 'ok') : 'hollow'}"></span>
-          <span>${esc(st.statusMsg)}</span>
+          <span class="dot ${st.active || st.capturing ? 'live' : st.report ? (st.report.graphics?.failed > 0 || st.report.performance?.status === 'fail' ? 'warn' : 'ok') : 'hollow'}"></span>
+          <span>${esc(st.capturing ? st.captureMsg : st.statusMsg)}</span>
         </span>
       </div>
+
+      ${st.capturing ? `
+      <div class="val-capture-bar">
+        <div>
+          <b>${st.captureGuided ? `Guided 120s Benchmark (${st.captureRemainingSecs}s left)` : `Live Auto Capture (${st.captureElapsedSecs}s)`}</b>
+          <div class="val-kpi-sub">Active Phase: <b>${esc(st.capturePhase)}</b> · PresentMon ETW: ${st.capturePresentmonActive ? 'Active' : 'JSONL Fallback'}</div>
+        </div>
+        <div class="val-marker-row">
+          <span style="font-size:11.5px;color:var(--fg-muted)">Manual Scene Markers:</span>
+          ${(['menus', 'loading_screens', 'cutscenes', 'walking', 'driving', 'combat', 'dense_world'] as const).map(m => `
+            <button type="button" class="btn sm${st.capturePhase === m ? ' primary' : ''}" data-val-mark="${m}">${esc(m.replace('_', ' '))}</button>
+          `).join('')}
+        </div>
+      </div>` : ''}
 
       <div class="tabs-row">
         <div class="underline-tabs" role="tablist" aria-label="Validator sections">${tabsHtml}</div>
@@ -204,6 +293,7 @@ export function renderValidator(cfg: Config): string {
 
 function renderOverview(cfg: Config): string {
   const r = st.report
+  const d = st.discovery
   const g = r?.graphics
   const rt = r?.rayTracing
   const mem = r?.memory
@@ -215,65 +305,110 @@ function renderOverview(cfg: Config): string {
       <section class="card">
         <div class="setting-row">
           <div class="setting-info">
-            <span class="setting-label">Validation Mode &amp; Instrumentation</span>
-            <p class="setting-desc">Normal gameplay never incurs validator instrumentation overhead unless launched here or with LARP_VALIDATOR_LOG.</p>
+            <span class="setting-label">Automatic Runtime &amp; Telemetry Discovery</span>
+            <p class="setting-desc">
+              Runtime Process: <b>${d?.activePid ? `${esc(d.activeProcessName)} (PID ${d.activePid})` : 'Armed — launch Play to attach automatically'}</b> ·
+              PresentMon: <b>${d?.presentmonExe ? esc(d.presentmonKind) : 'Not detected'}</b> (${d?.presentmonCanRunDirect ? 'Direct ETW OK' : 'UAC elevation recommended'})
+            </p>
+            <p class="setting-desc">
+              Auto Cache: <code>${esc(d?.cacheDir || cfg.paths.cacheDir || 'Not found')}</code> ·
+              Auto Log: <code>${esc(d?.runtimeLog || 'None yet')}</code> ·
+              Auto JSONL: <code>${esc(d?.validatorJsonl || 'Armed on next Play/Capture')}</code>
+            </p>
           </div>
           <div class="setting-control-cell">
-            <div class="select-wrap">
-              <select class="select-native" id="val-mode-select">
-                <option value="standalone"${st.mode === 'standalone' ? ' selected' : ''}>Standalone Synthetic GPU Tests</option>
-                <option value="live"${st.mode === 'live' ? ' selected' : ''}>Live Luffy Runtime Diagnostics</option>
-                <option value="reference"${st.mode === 'reference' ? ' selected' : ''}>Xbox Reference Comparison</option>
-              </select>
-              <span class="select-chevron">${icons.chevron}</span>
-            </div>
+            <button type="button" class="btn sm" data-val-action="refresh-discover">${icons.refresh}<span>Re-scan</span></button>
+            ${!d?.presentmonExe ? `<button type="button" class="btn sm primary" data-val-action="install-presentmon">${icons.download}<span>Install PresentMon 2.6.1</span></button>` : ''}
           </div>
         </div>
-        <div class="setting-row">
-          <div class="val-checks-row">
-            <label class="val-check-pill"><input type="checkbox" id="val-opt-debug"${st.debugLayer ? ' checked' : ''}> Enable D3D12 Debug Layer + GBV</label>
-            <label class="val-check-pill"><input type="checkbox" id="val-opt-bench"${st.benchPipelines ? ' checked' : ''}> Isolated Pipeline Cold/Warm Bench</label>
-            <label class="val-check-pill"><input type="checkbox" id="val-opt-matrix"${st.includeMatrix ? ' checked' : ''}> Resolution / Profile Matrix Sweep</label>
-          </div>
-        </div>
+
         <div class="setting-row">
           <div class="setting-info">
-            <span class="setting-label">Runtime Cache Dir</span>
-            <p class="setting-desc"><bdi dir="ltr">${esc(cfg.paths.cacheDir || 'Not configured in Game & Paths')}</bdi></p>
+            <span class="setting-label">120s Benchmark &amp; Controlled Settings Override (Temporary — Does Not Alter Saved Config)</span>
+            <p class="setting-desc">Baseline tests keep Frame Generation OFF. Controlled overrides inject isolated env flags into your next Play session during capture.</p>
           </div>
-          <div class="setting-control-cell">
-            <button type="button" class="btn sm" data-val-action="pick-log">${icons.folder}<span>${st.logPath ? 'Runtime Log Set' : 'Attach Log'}</span></button>
-            <button type="button" class="btn sm" data-val-action="pick-presentmon">${icons.folder}<span>${st.presentmonCsv ? 'PresentMon CSV Set' : 'Attach PresentMon CSV'}</span></button>
+          <div class="setting-control-cell" style="flex-wrap:wrap;gap:6px">
+            <select class="select-native" id="val-guided-scene" title="Guided 120s scene mode">
+              <option value="all_120s"${st.guidedScene === 'all_120s' ? ' selected' : ''}>120s All Scenes (4×30s)</option>
+              <option value="walking"${st.guidedScene === 'walking' ? ' selected' : ''}>120s Walking</option>
+              <option value="driving"${st.guidedScene === 'driving' ? ' selected' : ''}>120s Driving</option>
+              <option value="combat"${st.guidedScene === 'combat' ? ' selected' : ''}>120s Combat</option>
+              <option value="dense_world"${st.guidedScene === 'dense_world' ? ' selected' : ''}>120s Dense City</option>
+            </select>
+            <select class="select-native" id="val-bench-res" title="Benchmark output resolution">
+              <option value=""${st.benchResolution === '' ? ' selected' : ''}>Res: Current Config</option>
+              <option value="1280x720"${st.benchResolution === '1280x720' ? ' selected' : ''}>720p (1280×720)</option>
+              <option value="1920x1080"${st.benchResolution === '1920x1080' ? ' selected' : ''}>1080p (1920×1080)</option>
+              <option value="2560x1440"${st.benchResolution === '2560x1440' ? ' selected' : ''}>1440p (2560×1440)</option>
+              <option value="3840x2160"${st.benchResolution === '3840x2160' ? ' selected' : ''}>4K (3840×2160)</option>
+            </select>
+            <select class="select-native" id="val-bench-rt" title="RT diagnostic toggle">
+              <option value="hardware"${st.benchRt === 'hardware' ? ' selected' : ''}>RT: Hardware (Accuracy)</option>
+              <option value="off"${st.benchRt === 'off' ? ' selected' : ''}>RT: Off (Diagnostic)</option>
+            </select>
+            <select class="select-native" id="val-bench-rec" title="Reconstruction comparison">
+              <option value=""${st.benchReconstruction === '' ? ' selected' : ''}>Recon: Current Config</option>
+              <option value="native"${st.benchReconstruction === 'native' ? ' selected' : ''}>Native 1/1 (No DLSS, FG Off)</option>
+              <option value="title_taau"${st.benchReconstruction === 'title_taau' ? ' selected' : ''}>Original Title TAAU (FG Off)</option>
+              <option value="dlss_quality"${st.benchReconstruction === 'dlss_quality' ? ' selected' : ''}>DLSS Quality (FG Off)</option>
+              <option value="dlss_balanced"${st.benchReconstruction === 'dlss_balanced' ? ' selected' : ''}>DLSS Balanced (FG Off)</option>
+              <option value="dlss_performance"${st.benchReconstruction === 'dlss_performance' ? ' selected' : ''}>DLSS Performance (FG Off)</option>
+            </select>
           </div>
         </div>
+
+        <div class="setting-row">
+          <div class="val-checks-row">
+            <select class="select-native" id="val-mode-select">
+              <option value="live"${st.mode === 'live' ? ' selected' : ''}>Mode: Live Gameplay + Standalone Suite</option>
+              <option value="standalone"${st.mode === 'standalone' ? ' selected' : ''}>Mode: Standalone Synthetic GPU Only</option>
+              <option value="reference"${st.mode === 'reference' ? ' selected' : ''}>Mode: Xbox Reference Comparison</option>
+            </select>
+            <label class="val-check-pill"><input type="checkbox" id="val-opt-elevate"${st.elevatePresentmon ? ' checked' : ''}> Elevate PresentMon ETW (UAC)</label>
+            <label class="val-check-pill"><input type="checkbox" id="val-opt-debug"${st.debugLayer ? ' checked' : ''}> D3D12 Debug Layer + GBV</label>
+            <label class="val-check-pill"><input type="checkbox" id="val-opt-bench"${st.benchPipelines ? ' checked' : ''}> Pipeline Cold/Warm Bench</label>
+            <label class="val-check-pill"><input type="checkbox" id="val-opt-matrix"${st.includeMatrix ? ' checked' : ''}> Controlled Matrix Plan</label>
+          </div>
+        </div>
+
+        <details class="val-disclosure">
+          <summary>Manual Import / Override Files (Optional — automatic discovery is used by default)</summary>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Manual Trace &amp; CSV Overrides</span>
+              <p class="setting-desc">CSV: ${esc(st.presentmonCsv || '(auto)')} · JSONL: ${esc(st.validatorLogPath || '(auto)')} · Log: ${esc(st.logPath || '(auto)')}</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-val-action="pick-presentmon">${icons.folder}<span>PresentMon CSV</span></button>
+              <button type="button" class="btn sm" data-val-action="pick-jsonl">${icons.folder}<span>Validator JSONL</span></button>
+              <button type="button" class="btn sm" data-val-action="pick-log">${icons.folder}<span>Runtime Log</span></button>
+            </div>
+          </div>
+        </details>
       </section>
 
       ${r ? `
+      ${perf?.worldLowFpsDiagnosis ? `<div class="val-diagnosis"><b>World Performance Diagnosis:</b> ${esc(perf.worldLowFpsDiagnosis)}</div>` : ''}
       <div class="val-kpi-grid">
+        <div class="val-kpi">
+          <span class="val-kpi-label">World Rendered FPS (Excl. Menus)</span>
+          <span class="val-kpi-val">${fmtOpt(perf?.renderedFps, ' FPS', 1)}</span>
+          <span class="val-kpi-sub">Presented: ${fmtOpt(perf?.presentedFps, ' FPS', 1)} · Displayed: ${fmtOpt(perf?.displayedFps, ' FPS', 1)} · FG: ${fmtOpt(perf?.generatedFps, ' FPS', 1)}</span>
+        </div>
         <div class="val-kpi">
           <span class="val-kpi-label">Host GPU &amp; Driver</span>
           <span class="val-kpi-val">${esc(r.host?.adapter || 'Unknown')}</span>
           <span class="val-kpi-sub">Driver ${esc(r.host?.driverVersion || '?')} · ${esc(r.host?.dxrLabel || '')}</span>
         </div>
         <div class="val-kpi">
-          <span class="val-kpi-label">Graphics Correctness</span>
+          <span class="val-kpi-label">Graphics &amp; Ray Tracing</span>
           <span class="val-kpi-val">${g?.passed ?? 0} Pass / ${g?.failed ?? 0} Fail</span>
-          <span class="val-kpi-sub">${g?.unverified ?? 0} Unverified live-scene checks</span>
-        </div>
-        <div class="val-kpi">
-          <span class="val-kpi-label">Ray Tracing Lifecycle</span>
-          <span class="val-kpi-val">${rt?.rtActive ? 'Active' : 'Inactive'} / ${rt?.rtOutputValidated ? 'Validated' : 'Unverified'}</span>
-          <span class="val-kpi-sub">Req:${String(!!rt?.rtRequested)} Sup:${String(!!rt?.rtSupported)} · ${(rt?.rayqueryDispatchMs ?? 0).toFixed(3)} ms RQ</span>
+          <span class="val-kpi-sub">DXR: ${rt?.rtActive ? 'Active' : 'Off'} / ${rt?.rtOutputValidated ? 'Validated' : 'Unverified'} · Live RT: ${badge(rt?.liveRuntimeRtStatus || 'unverified')}</span>
         </div>
         <div class="val-kpi">
           <span class="val-kpi-label">DXGI VRAM &amp; Target</span>
           <span class="val-kpi-val">${fmtOpt(mem?.dedicatedUsedMb, ' MiB', 0)} / ${fmtOpt(mem?.dxgiBudgetMb, ' MiB', 0)}</span>
           <div class="val-bar-track"><div class="val-bar-fill" style="width:${vramPct.toFixed(1)}%"></div></div>
-        </div>
-        <div class="val-kpi">
-          <span class="val-kpi-label">Performance (33.33 ms Budget)</span>
-          <span class="val-kpi-val">${perf?.renderedFps != null ? `${perf.renderedFps.toFixed(1)} FPS` : 'Unverified'}</span>
-          <span class="val-kpi-sub">${esc(perf?.bottleneck || 'No live trace')}</span>
         </div>
       </div>
 
@@ -286,7 +421,7 @@ function renderOverview(cfg: Config): string {
           </ul>
         </div></div>
       </section>` : ''}
-      ` : `<div class="empty-state">Press <b>Start Test</b> above to run live D3D12, DXR, memory, pipeline and performance validation.</div>`}
+      ` : `<div class="empty-state">Click <b>Start Auto Capture</b> during gameplay or <b>Run Validator</b> above to analyze GPU passes, bottlenecks, and frame pacing.</div>`}
     </div>`
 }
 
@@ -297,8 +432,12 @@ function renderReference(): string {
   return `
     <div class="val-shell">
       <div class="val-toolbar">
-        <span class="card-title">Xbox Series S / Series X vs Luffy Profiles</span>
-        <button type="button" class="btn sm" data-val-action="pick-ref-profile">${icons.upload}<span>Import Console Reference JSON</span></button>
+        <span class="card-title">Xbox Console Reference vs Luffy Runtime Settings (Strict Provenance)</span>
+        <div class="val-toolbar-group">
+          <button type="button" class="btn sm" data-val-action="tpl-console-s">${icons.download}<span>Export Series S Template</span></button>
+          <button type="button" class="btn sm" data-val-action="tpl-console-x">${icons.download}<span>Export Series X Template</span></button>
+          <button type="button" class="btn sm primary" data-val-action="pick-ref-profile">${icons.upload}<span>Import Console Reference JSON</span></button>
+        </div>
       </div>
       <section class="card" style="overflow-x:auto">
         <table class="val-table">
@@ -349,7 +488,7 @@ function renderGraphics(): string {
 
 function renderRayTracing(): string {
   const rt = st.report?.rayTracing
-  if (!rt) return `<div class="empty-state">Run validation to verify DXR Tier, BLAS/TLAS construction, RayQuery outputs and GPU pass timings.</div>`
+  if (!rt) return `<div class="empty-state">Run validation to verify DXR Tier, BLAS/TLAS construction, RayQuery outputs and live GPU RT passes.</div>`
   return `
     <div class="val-shell">
       <div class="val-kpi-grid">
@@ -357,7 +496,7 @@ function renderRayTracing(): string {
         <div class="val-kpi"><span class="val-kpi-label">RT Supported</span><span class="val-kpi-val">${rt.rtSupported ? badge('pass') : badge('fail')}</span></div>
         <div class="val-kpi"><span class="val-kpi-label">RT Active</span><span class="val-kpi-val">${rt.rtActive ? badge('pass') : badge('fail')}</span></div>
         <div class="val-kpi"><span class="val-kpi-label">RT Output Validated</span><span class="val-kpi-val">${rt.rtOutputValidated ? badge('pass') : badge('fail')}</span></div>
-        <div class="val-kpi"><span class="val-kpi-label">Live Title RT State</span><span class="val-kpi-val">${badge(rt.liveRuntimeRtStatus)}</span><span class="val-kpi-sub">${esc(rt.liveRuntimeDetail)}</span></div>
+        <div class="val-kpi"><span class="val-kpi-label">Live Title RT Passes</span><span class="val-kpi-val">${badge(rt.liveRuntimeRtStatus)}</span><span class="val-kpi-sub">${esc(rt.liveRuntimeDetail)}</span></div>
       </div>
 
       <section class="card">
@@ -386,14 +525,14 @@ function renderRayTracing(): string {
 
 function renderPipelines(): string {
   const p = st.report?.pipelines
-  if (!p) return `<div class="empty-state">Run validation (with Cache Dir configured) to inspect the 88,497 pipelines &amp; cold/warm benchmarks.</div>`
+  if (!p) return `<div class="empty-state">Run validation to inspect discovered pipelines, stalls &amp; cold/warm benchmarks.</div>`
   return `
     <div class="val-shell">
       <div class="val-kpi-grid">
         <div class="val-kpi"><span class="val-kpi-label">Discovered Pipelines</span><span class="val-kpi-val">${p.totalDiscovered.toLocaleString()}</span><span class="val-kpi-sub">${p.cachePresent ? esc(p.cacheDir || '') : 'No cache dir scanned'}</span></div>
         <div class="val-kpi"><span class="val-kpi-label">Unique / Duplicates</span><span class="val-kpi-val">${p.uniqueKeys.toLocaleString()} / ${p.duplicateRequests.toLocaleString()}</span><span class="val-kpi-sub">Canonical dedup candidates: ${p.canonicalDedupCandidates.toLocaleString()}</span></div>
         <div class="val-kpi"><span class="val-kpi-label">Required vs Speculative</span><span class="val-kpi-val">${p.requiredDrawnOrCompute.toLocaleString()} / ${p.speculativeUnused.toLocaleString()}</span><span class="val-kpi-sub">Gfx:${p.graphicsPipelines} Mesh:${p.meshPipelines} CS:${p.computePipelines}</span></div>
-        <div class="val-kpi"><span class="val-kpi-label">Blobs &amp; Shaders on Disk</span><span class="val-kpi-val">${p.cachedBlobsCount.toLocaleString()} blobs</span><span class="val-kpi-sub">${p.cachedBlobsMb.toFixed(1)} MiB PSO · ${p.shaderCacheMb.toFixed(1)} MiB DXIL</span></div>
+        <div class="val-kpi"><span class="val-kpi-label">First-Use Runtime Stalls</span><span class="val-kpi-val">${p.logFirstUseStalls}</span><span class="val-kpi-sub">Worst stall: ${fmtOpt(p.logWorstStallMs, ' ms')} · Blobs: ${p.cachedBlobsCount.toLocaleString()} (${p.cachedBlobsMb.toFixed(1)} MiB)</span></div>
       </div>
 
       <section class="card"><div class="setting-row"><div class="setting-info">
@@ -432,25 +571,96 @@ function renderMemory(): string {
       </div>
       <section class="card"><div class="setting-row"><div class="setting-info">
         <span class="card-title">8 GB Residency &amp; Leak Check</span>
-        <p class="setting-desc">${esc(m.detail)} | Pressure events observed: ${m.livePressureEvents} | Max pressure level: ${m.liveMaxPressureLevel} | Leak suspected: ${String(m.leakSuspected)}</p>
+        <p class="setting-desc">${esc(m.detail)} | Pressure events: ${m.livePressureEvents} | Max pressure: ${m.liveMaxPressureLevel} | Leak suspected: ${String(m.leakSuspected)}</p>
       </div></div></section>
     </div>`
 }
 
 function renderPerformance(): string {
   const p = st.report?.performance
-  if (!p) return `<div class="empty-state">Run validation (optionally with a PresentMon CSV or live runtime log) to analyze frame pacing.</div>`
+  if (!p) return `<div class="empty-state">Use <b>Start Auto Capture</b> during gameplay or <b>Run Validator</b> to analyze frame pacing and bottlenecks.</div>`
+  const pmv = p.presentmonValidation
+  const cats = p.categories ?? []
+  const bns = p.rankedBottlenecks ?? []
+  const passes = p.gpuPasses ?? []
+
   return `
     <div class="val-shell">
-      <div class="val-kpi-grid">
-        <div class="val-kpi"><span class="val-kpi-label">Rendered FPS (Not FG)</span><span class="val-kpi-val">${fmtOpt(p.renderedFps, ' FPS', 1)}</span><span class="val-kpi-sub">Displayed: ${fmtOpt(p.displayedFps, ' FPS', 1)} · ${badge(p.status)}</span></div>
-        <div class="val-kpi"><span class="val-kpi-label">Frame Time Avg / P95 / P99</span><span class="val-kpi-val">${fmtOpt(p.avgFrameMs, ' ms')}</span><span class="val-kpi-sub">P95: ${fmtOpt(p.p95FrameMs, ' ms')} · P99: ${fmtOpt(p.p99FrameMs, ' ms')}</span></div>
-        <div class="val-kpi"><span class="val-kpi-label">1% Low / 0.1% Low</span><span class="val-kpi-val">${fmtOpt(p.low1PctFps, ' FPS', 1)} / ${fmtOpt(p.low01PctFps, ' FPS', 1)}</span><span class="val-kpi-sub">&gt; 33.33 ms misses: ${fmtOpt(p.over3333MsPct, '%', 1)}</span></div>
-        <div class="val-kpi"><span class="val-kpi-label">Bottleneck Diagnosis</span><span class="val-kpi-val" style="font-size:14px">${esc(p.bottleneck)}</span><span class="val-kpi-sub">Synthetic queue pacing (${p.syntheticQueueFrames}f): ${p.syntheticAvgSubmitMs.toFixed(3)} ms</span></div>
+      <div class="val-diagnosis">
+        <b>World Low-FPS Primary Diagnosis:</b> ${esc(p.worldLowFpsDiagnosis)}
+        <div class="val-kpi-sub" style="margin-top:4px">
+          Source: <code>${esc(p.sourceKind)}</code> · True Per-Frame Percentiles: <b>${p.isPerFrame ? 'YES (PresentMon / frame_sample)' : 'NO (Withheld — never calculated from 1s windows)'}</b>
+        </div>
       </div>
 
+      <div class="val-kpi-grid">
+        <div class="val-kpi"><span class="val-kpi-label">Rendered FPS (Excl. FG)</span><span class="val-kpi-val">${fmtOpt(p.renderedFps, ' FPS', 1)}</span><span class="val-kpi-sub">True engine render rate · Samples: ${p.sampleCount}</span></div>
+        <div class="val-kpi"><span class="val-kpi-label">Presented / Displayed FPS</span><span class="val-kpi-val">${fmtOpt(p.presentedFps, ' FPS', 1)}</span><span class="val-kpi-sub">Displayed: ${fmtOpt(p.displayedFps, ' FPS', 1)}</span></div>
+        <div class="val-kpi"><span class="val-kpi-label">Generated FPS (DLSS/XeSS FG)</span><span class="val-kpi-val">${fmtOpt(p.generatedFps, ' FPS', 1)}</span><span class="val-kpi-sub">Baseline requires FG = 0.0</span></div>
+        <div class="val-kpi"><span class="val-kpi-label">Frame Time / P95 / P99 / 1% Low</span><span class="val-kpi-val">${fmtOpt(p.avgFrameMs, ' ms')}</span><span class="val-kpi-sub">P95: ${fmtOpt(p.p95FrameMs, ' ms')} · P99: ${fmtOpt(p.p99FrameMs, ' ms')} · 1% Low: ${fmtOpt(p.low1PctFps, ' FPS', 1)}</span></div>
+      </div>
+
+      ${bns.length ? `
+      <section class="card" style="overflow-x:auto">
+        <div class="setting-row"><span class="card-title">Ranked Bottlenecks (Ordered by Measured ms/frame vs 33.33 ms Budget)</span></div>
+        <table class="val-table">
+          <thead><tr><th>Rank</th><th>Bottleneck Category</th><th>Measured</th><th>% of 33.33ms</th><th>Evidence</th></tr></thead>
+          <tbody>
+            ${bns.map((b: any) => `
+              <tr><td><b>#${b.rank}</b></td><td><b>${esc(b.category)}</b><div class="val-kpi-sub">${esc(b.explanation)}</div></td><td><b>${b.measuredMs.toFixed(2)} ms</b></td><td>${b.pctOf33msBudget.toFixed(1)}%</td><td>${esc(b.evidence)}</td></tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </section>` : ''}
+
+      ${cats.length ? `
+      <section class="card" style="overflow-x:auto">
+        <div class="setting-row"><span class="card-title">Gameplay vs Non-Gameplay Breakdown (Menus &amp; Loading Excluded From World FPS)</span></div>
+        <table class="val-table">
+          <thead><tr><th>Category</th><th>World FPS?</th><th>Samples</th><th>Rendered</th><th>Presented</th><th>Displayed</th><th>Generated</th><th>Avg ms</th><th>P95 ms</th><th>1% Low</th></tr></thead>
+          <tbody>
+            ${cats.map((c: any) => `
+              <tr>
+                <td><b>${esc(c.category)}</b></td>
+                <td>${c.excludeFromWorld ? badge('unknown') : badge('pass')}</td>
+                <td>${c.sampleCount}</td>
+                <td>${fmtOpt(c.renderedFps, '', 1)}</td>
+                <td>${fmtOpt(c.presentedFps, '', 1)}</td>
+                <td>${fmtOpt(c.displayedFps, '', 1)}</td>
+                <td>${fmtOpt(c.generatedFps, '', 1)}</td>
+                <td>${fmtOpt(c.avgFrameMs, ' ms')}</td>
+                <td>${fmtOpt(c.p95FrameMs, ' ms')}</td>
+                <td>${fmtOpt(c.low1PctFps, ' FPS', 1)}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </section>` : ''}
+
+      ${passes.length ? `
+      <section class="card" style="overflow-x:auto">
+        <div class="setting-row"><span class="card-title">Per-Pass GPU Timestamps (cardzones ID3D12QueryHeap)</span></div>
+        <table class="val-table">
+          <thead><tr><th>Pass / Shader Group</th><th>Queue</th><th>RT?</th><th>Avg ms/frame</th><th>Stretches/f</th><th>Longest</th></tr></thead>
+          <tbody>
+            ${passes.map((g: any) => `
+              <tr><td><b>${esc(g.name)}</b></td><td>${esc(g.queue)}</td><td>${g.isRt ? badge('pass') : ''}</td><td>${g.avgMs.toFixed(3)} ms</td><td>${g.stretchesPerFrame.toFixed(1)}</td><td>${g.longestMs.toFixed(3)} ms</td></tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </section>` : ''}
+
+      ${pmv ? `
       <section class="card">
-        <div class="setting-row"><span class="card-title">External Profiling &amp; Capture Integrations</span></div>
+        <div class="setting-row"><div class="setting-info">
+          <span class="card-title">PresentMon CSV Schema &amp; Primary SwapChain Validation</span>
+          <p class="setting-desc">Schema: <b>${esc(pmv.schemaVersion)}</b> · Selected Process: <b>${esc(pmv.selectedProcess || '?')}</b> (PID ${pmv.selectedPid ?? '?'}) · Primary SwapChain: <code>${esc(pmv.selectedSwapchain || '?')}</code> · Dropped: ${pmv.droppedFrames} · Excluded FG Frames: ${pmv.generatedFramesExcluded}</p>
+          ${pmv.warnings?.length ? `<p class="setting-desc">${esc(pmv.warnings.join(' | '))}</p>` : ''}
+        </div></div>
+      </section>` : ''}
+
+      <section class="card">
+        <div class="setting-row"><span class="card-title">Capture &amp; Profiler Tools (Synthetic Queue Sanity: ${p.syntheticQueueFrames}f = ${p.syntheticAvgSubmitMs.toFixed(3)} ms — Never Used As FPS)</span></div>
         <table class="val-table">
           <thead><tr><th>Tool</th><th>Status</th><th>Detected Path / Launch Command</th></tr></thead>
           <tbody>
@@ -474,10 +684,13 @@ function renderImages(): string {
       <section class="card">
         <div class="setting-row">
           <div class="setting-info">
-            <span class="setting-label">Xbox Reference Screenshot</span>
+            <span class="setting-label">Xbox Reference Screenshot &amp; Metadata Guard</span>
             <p class="setting-desc"><bdi dir="ltr">${esc(st.refImage || 'Not selected')}</bdi></p>
           </div>
-          <button type="button" class="btn sm" data-val-action="pick-ref-img">${icons.folder}<span>Choose Reference</span></button>
+          <div class="setting-control-cell">
+            <button type="button" class="btn sm" data-val-action="tpl-image-meta">${icons.download}<span>Export .meta.json Template</span></button>
+            <button type="button" class="btn sm" data-val-action="pick-ref-img">${icons.folder}<span>Choose Reference</span></button>
+          </div>
         </div>
         <div class="setting-row">
           <div class="setting-info">
@@ -574,6 +787,7 @@ function renderReports(): string {
       <div class="val-toolbar">
         <span class="card-title">Saved Validator Reports (${st.reports.length})</span>
         <div class="val-toolbar-group">
+          <button type="button" class="btn sm primary" data-val-action="export-bundle">${icons.download}<span>Export Diagnostic Bundle (.zip)</span></button>
           <button type="button" class="btn sm" data-val-action="open-reports-folder">${icons.folder}<span>Open Reports Folder</span></button>
           <button type="button" class="btn sm" data-val-action="refresh-reports">${icons.refresh}<span>Refresh</span></button>
         </div>
@@ -609,6 +823,15 @@ export async function handleValidatorClick(
     refreshUi()
     return true
   }
+  if (button.dataset.valMark) {
+    try {
+      const m = button.dataset.valMark
+      await invoke('validator_mark_scene', { scene: m })
+      st.capturePhase = m
+      refreshUi()
+    } catch (e) { showNotice(e, true) }
+    return true
+  }
   if (button.dataset.valLoad) {
     try {
       const p = button.dataset.valLoad
@@ -638,9 +861,44 @@ export async function handleValidatorClick(
 
   try {
     switch (act) {
+      case 'refresh-discover':
+        await refreshDiscovery(cfg, refreshUi)
+        break
+      case 'install-presentmon': {
+        showNotice('Downloading official PresentMon 2.6.1 (SHA-256 verified)…')
+        const dst = await invoke<string>('validator_install_presentmon', { larpExe: cfg.paths.larpExe || '' })
+        await refreshDiscovery(cfg, refreshUi)
+        showNotice(`Installed PresentMon 2.6.1 to ${dst}`)
+        break
+      }
+      case 'start-capture':
+      case 'start-guided-120': {
+        const guided = act === 'start-guided-120'
+        await invoke('validator_start_capture', {
+          request: {
+            guidedBenchmark: guided,
+            guidedScene: st.guidedScene,
+            durationSecs: guided ? 120 : 0,
+            elevatePresentmon: st.elevatePresentmon,
+            targetPid: st.discovery?.activePid ?? null,
+            benchResolution: st.benchResolution || null,
+            benchRt: st.benchRt || null,
+            benchReconstruction: st.benchReconstruction || null,
+            config: cfg,
+          },
+        })
+        st.capturing = true
+        refreshUi()
+        break
+      }
+      case 'stop-capture':
+        await invoke('validator_stop_capture')
+        st.capturing = false
+        refreshUi()
+        break
       case 'start':
         st.active = true
-        st.statusMsg = 'Starting Luffy Validator…'
+        st.statusMsg = 'Running Luffy Validator…'
         refreshUi()
         await invoke('validator_start', {
           larpExe: cfg.paths.larpExe || '',
@@ -655,6 +913,8 @@ export async function handleValidatorClick(
             logPath: st.logPath || null,
             validatorLogPath: st.validatorLogPath || null,
             presentmonCsv: st.presentmonCsv || null,
+            markersPath: st.markersPath || null,
+            autoDiscover: true,
             referenceProfile: st.refProfilePath || null,
             refImage: st.refImage || null,
             captureImage: st.capImage || null,
@@ -664,21 +924,41 @@ export async function handleValidatorClick(
       case 'stop':
         await invoke('validator_stop')
         st.active = false
+        st.capturing = false
         st.statusMsg = 'Stopped by user.'
         refreshUi()
         break
-      case 'export-report':
-        if (st.reportPath) {
-          const dst = await save({ defaultPath: st.reportPath.split(/[\\/]/).pop() || 'luffy-validator-report.json' })
-          if (typeof dst === 'string') {
-            await invoke('validator_export_report', { source: st.reportPath, destination: dst })
-            showNotice(`Exported report to ${dst}`)
-          }
+      case 'export-bundle': {
+        const dst = await save({ defaultPath: 'luffy-diagnostic-bundle.zip', filters: [{ name: 'ZIP Archive', extensions: ['zip'] }] })
+        if (typeof dst === 'string') {
+          const out = await invoke<string>('validator_export_bundle', {
+            reportPath: st.reportPath || null,
+            destination: dst,
+          })
+          showNotice(`Exported diagnostic bundle to ${out}`)
         }
         break
+      }
+      case 'tpl-console-s':
+      case 'tpl-console-x':
+      case 'tpl-image-meta': {
+        const kind = act === 'tpl-console-x' ? 'console-x' : act === 'tpl-image-meta' ? 'image-meta' : 'console-s'
+        const defaultName = kind === 'image-meta' ? 'capture.png.meta.json' : `${kind}-reference-template.json`
+        const dst = await save({ defaultPath: defaultName, filters: [{ name: 'JSON', extensions: ['json'] }] })
+        if (typeof dst === 'string') {
+          await invoke('validator_generate_template', { larpExe: cfg.paths.larpExe || '', kind, destination: dst })
+          showNotice(`Saved template to ${dst}`)
+        }
+        break
+      }
       case 'pick-log': {
         const chosen = await open({ title: 'Select Luffy Runtime Log', multiple: false })
         if (typeof chosen === 'string') { st.logPath = chosen; refreshUi() }
+        break
+      }
+      case 'pick-jsonl': {
+        const chosen = await open({ title: 'Select Validator Telemetry JSONL', multiple: false, filters: [{ name: 'JSONL', extensions: ['jsonl', 'json'] }] })
+        if (typeof chosen === 'string') { st.validatorLogPath = chosen; refreshUi() }
         break
       }
       case 'pick-presentmon': {
@@ -764,22 +1044,15 @@ export async function handleValidatorClick(
 }
 
 export function handleValidatorInputChange(target: HTMLElement): boolean {
-  if (target.id === 'val-mode-select' && target instanceof HTMLSelectElement) {
-    st.mode = target.value as any
-    return true
-  }
-  if (target.id === 'val-opt-debug' && target instanceof HTMLInputElement) {
-    st.debugLayer = target.checked
-    return true
-  }
-  if (target.id === 'val-opt-bench' && target instanceof HTMLInputElement) {
-    st.benchPipelines = target.checked
-    return true
-  }
-  if (target.id === 'val-opt-matrix' && target instanceof HTMLInputElement) {
-    st.includeMatrix = target.checked
-    return true
-  }
+  if (target.id === 'val-mode-select' && target instanceof HTMLSelectElement) { st.mode = target.value as any; return true }
+  if (target.id === 'val-guided-scene' && target instanceof HTMLSelectElement) { st.guidedScene = target.value as any; return true }
+  if (target.id === 'val-bench-res' && target instanceof HTMLSelectElement) { st.benchResolution = target.value as any; return true }
+  if (target.id === 'val-bench-rt' && target instanceof HTMLSelectElement) { st.benchRt = target.value as any; return true }
+  if (target.id === 'val-bench-rec' && target instanceof HTMLSelectElement) { st.benchReconstruction = target.value as any; return true }
+  if (target.id === 'val-opt-elevate' && target instanceof HTMLInputElement) { st.elevatePresentmon = target.checked; return true }
+  if (target.id === 'val-opt-debug' && target instanceof HTMLInputElement) { st.debugLayer = target.checked; return true }
+  if (target.id === 'val-opt-bench' && target instanceof HTMLInputElement) { st.benchPipelines = target.checked; return true }
+  if (target.id === 'val-opt-matrix' && target instanceof HTMLInputElement) { st.includeMatrix = target.checked; return true }
   if (target.id === 'val-overlay-slider' && target instanceof HTMLInputElement) {
     const pct = Number(target.value)
     st.overlayOpacity = pct

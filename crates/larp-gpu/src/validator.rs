@@ -54,6 +54,35 @@ pub fn enabled() -> bool {
     TX.get_or_init(init_channel).is_some()
 }
 
+#[inline]
+pub(crate) fn gpu_passes_enabled() -> bool {
+    static GPU_PASSES: OnceLock<bool> = OnceLock::new();
+    *GPU_PASSES.get_or_init(|| {
+        enabled()
+            && std::env::var("LARP_VALIDATOR_GPU_PASSES")
+                .is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -118,8 +147,107 @@ pub(crate) fn emit_pipeline_stall(key: &str, waited_ms: f64, made_here: bool) {
     if !enabled() {
         return;
     }
+    let k = json_escape(key);
     send(format!(
-        "{{\"ts_ms\":{},\"kind\":\"pipeline_stall\",\"key\":\"{key}\",\"waited_ms\":{waited_ms:.3},\"made_here\":{made_here}}}",
+        "{{\"ts_ms\":{},\"kind\":\"pipeline_stall\",\"key\":\"{k}\",\"waited_ms\":{waited_ms:.3},\"made_here\":{made_here}}}",
+        now_ms()
+    ));
+}
+
+pub(crate) struct FrameSampleData {
+    pub dt_ms: f64,
+    pub present_ms: f64,
+    pub dlssfg_ms: f64,
+    pub prep_ms: f64,
+    pub pre_prep_ms: f64,
+    pub gpu_wait_ms: f64,
+    pub thin_wait_ms: f64,
+    pub reflex_ms: f64,
+    pub frame_wait_ms: f64,
+    pub heapfeed_ms: f64,
+    pub pso_wait_ms: f64,
+    pub copies_ms: f64,
+    pub copyback_ms: f64,
+    pub draws: u64,
+    pub making: u64,
+    pub startup_active: bool,
+    pub menu_locked: bool,
+    pub block_locked: bool,
+    pub vehicle: bool,
+    pub fg_each: u32,
+    pub state: &'static str,
+}
+
+pub(crate) fn emit_frame_sample(s: &FrameSampleData) {
+    if !enabled() {
+        return;
+    }
+    send(format!(
+        "{{\"ts_ms\":{},\"kind\":\"frame_sample\",\"state\":\"{}\",\"dt_ms\":{:.3},\"present_ms\":{:.3},\"dlssfg_ms\":{:.3},\"prep_ms\":{:.3},\"pre_prep_ms\":{:.3},\"gpu_wait_ms\":{:.3},\"thin_wait_ms\":{:.3},\"reflex_ms\":{:.3},\"frame_wait_ms\":{:.3},\"heapfeed_ms\":{:.3},\"pso_wait_ms\":{:.3},\"copies_ms\":{:.3},\"copyback_ms\":{:.3},\"draws\":{},\"making\":{},\"startup_active\":{},\"menu_locked\":{},\"block_locked\":{},\"vehicle\":{},\"fg_each\":{},\"pid\":{}}}",
+        now_ms(),
+        s.state,
+        s.dt_ms,
+        s.present_ms,
+        s.dlssfg_ms,
+        s.prep_ms,
+        s.pre_prep_ms,
+        s.gpu_wait_ms,
+        s.thin_wait_ms,
+        s.reflex_ms,
+        s.frame_wait_ms,
+        s.heapfeed_ms,
+        s.pso_wait_ms,
+        s.copies_ms,
+        s.copyback_ms,
+        s.draws,
+        s.making,
+        s.startup_active,
+        s.menu_locked,
+        s.block_locked,
+        s.vehicle,
+        s.fg_each,
+        std::process::id(),
+    ));
+}
+
+pub(crate) fn emit_state_marker(state: &str, source: &str) {
+    if !enabled() {
+        return;
+    }
+    send(format!(
+        "{{\"ts_ms\":{},\"kind\":\"state_marker\",\"state\":\"{}\",\"source\":\"{}\"}}",
+        now_ms(),
+        json_escape(state),
+        json_escape(source),
+    ));
+}
+
+pub(crate) fn emit_gpu_pass_summary(
+    frames: f64,
+    gfx_ms: f64,
+    compute_ms: f64,
+    rt_ms: f64,
+    passes: &[(&str, &str, f64, f64, f64, bool)],
+) {
+    if !enabled() {
+        return;
+    }
+    let mut pass_json = String::from("[");
+    for (i, (name, queue, avg_ms, stretches, longest_ms, is_rt)) in passes.iter().enumerate() {
+        if i > 0 {
+            pass_json.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(
+            pass_json,
+            "{{\"name\":\"{}\",\"queue\":\"{}\",\"avg_ms\":{avg_ms:.3},\"stretches\":{stretches:.2},\"longest_ms\":{longest_ms:.3},\"is_rt\":{is_rt}}}",
+            json_escape(name),
+            json_escape(queue),
+        );
+    }
+    pass_json.push(']');
+    send(format!(
+        "{{\"ts_ms\":{},\"kind\":\"gpu_pass_summary\",\"frames\":{frames:.0},\"gfx_ms\":{gfx_ms:.3},\"compute_ms\":{compute_ms:.3},\"rt_ms\":{rt_ms:.3},\"passes\":{pass_json}}}",
         now_ms()
     ));
 }

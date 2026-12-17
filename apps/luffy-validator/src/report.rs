@@ -120,6 +120,123 @@ pub fn write_all_formats(report: &ValidatorReport, out_dir: &Path, stem: &str) -
     Ok((json_path, csv_path, html_path))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn export_diagnostic_bundle(
+    report: &ValidatorReport,
+    bundle_dir: &Path,
+    presentmon_csv: Option<&Path>,
+    validator_jsonl: Option<&Path>,
+    runtime_log: Option<&Path>,
+    markers_file: Option<&Path>,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(bundle_dir)?;
+    let raw_dir = bundle_dir.join("raw");
+    std::fs::create_dir_all(&raw_dir)?;
+
+    std::fs::write(bundle_dir.join("report.json"), report.to_json().to_pretty())?;
+    std::fs::write(bundle_dir.join("summary.csv"), render_csv(report))?;
+    std::fs::write(bundle_dir.join("report.html"), render_html(report))?;
+    std::fs::write(bundle_dir.join("bottlenecks.json"), render_bottlenecks_json(report))?;
+    std::fs::write(bundle_dir.join("bottlenecks.md"), render_bottlenecks_md(report))?;
+    std::fs::write(bundle_dir.join("effective-config.json"), report.host.to_json().to_pretty())?;
+
+    let _ = crate::profiles::write_console_reference_template("series-s", &bundle_dir.join("series-s-reference-template.json"));
+    let _ = crate::profiles::write_console_reference_template("series-x", &bundle_dir.join("series-x-reference-template.json"));
+    let _ = crate::image_cmp::write_image_meta_template(&bundle_dir.join("image-meta-template.json"));
+
+    for (dst_name, src) in [
+        ("presentmon.csv", presentmon_csv),
+        ("validator-telemetry.jsonl", validator_jsonl),
+        ("runtime.log", runtime_log),
+        ("markers.json", markers_file),
+    ] {
+        if let Some(p) = src
+            && p.is_file()
+        {
+            let _ = std::fs::copy(p, raw_dir.join(dst_name));
+        }
+    }
+    if let Some(hm) = report
+        .image_comparison
+        .as_ref()
+        .and_then(|ic| ic.heatmap_path.as_deref())
+    {
+        let p = Path::new(hm);
+        if p.is_file() {
+            let _ = std::fs::copy(p, raw_dir.join("heatmap-diff.png"));
+        }
+    }
+    Ok(bundle_dir.to_path_buf())
+}
+
+fn render_bottlenecks_json(r: &ValidatorReport) -> String {
+    let items: Vec<crate::json::Json> = r
+        .performance
+        .ranked_bottlenecks
+        .iter()
+        .map(crate::model::BottleneckEntry::to_json)
+        .collect();
+    crate::json::Json::obj(vec![
+        ("runId", crate::json::Json::Str(r.run_id.clone())),
+        ("diagnosis", crate::json::Json::Str(r.performance.world_low_fps_diagnosis.clone())),
+        ("isPerFrame", crate::json::Json::Bool(r.performance.is_per_frame)),
+        ("renderedFps", crate::json::opt_f64(r.performance.rendered_fps)),
+        ("presentedFps", crate::json::opt_f64(r.performance.presented_fps)),
+        ("displayedFps", crate::json::opt_f64(r.performance.displayed_fps)),
+        ("generatedFps", crate::json::opt_f64(r.performance.generated_fps)),
+        ("rankedBottlenecks", crate::json::Json::Arr(items)),
+        (
+            "gpuPasses",
+            crate::json::Json::Arr(
+                r.performance
+                    .gpu_passes
+                    .iter()
+                    .map(crate::model::GpuPassTiming::to_json)
+                    .collect(),
+            ),
+        ),
+    ])
+    .to_pretty()
+}
+
+fn render_bottlenecks_md(r: &ValidatorReport) -> String {
+    let mut s = format!("# Luffy Diagnostic Bottleneck Analysis ({})\n\n", r.run_id);
+    let _ = writeln!(s, "**Diagnosis:** {}\n", r.performance.world_low_fps_diagnosis);
+    if !r.performance.categories.is_empty() {
+        s.push_str("## Gameplay vs Non-Gameplay Categories\n\n| Category | World? | Samples | Rendered FPS | Presented FPS | Displayed FPS | Generated FPS | Avg ms | P95 ms | 1% Low |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        for c in &r.performance.categories {
+            let f = |v: Option<f64>| v.map_or_else(|| "Unverified".into(), |x| format!("{x:.2}"));
+            let _ = writeln!(
+                s,
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                c.category,
+                if c.exclude_from_world { "Excluded" } else { "Included" },
+                c.sample_count,
+                f(c.rendered_fps),
+                f(c.presented_fps),
+                f(c.displayed_fps),
+                f(c.generated_fps),
+                f(c.avg_frame_ms),
+                f(c.p95_frame_ms),
+                f(c.low_1_pct_fps),
+            );
+        }
+        s.push('\n');
+    }
+    if !r.performance.ranked_bottlenecks.is_empty() {
+        s.push_str("## Ranked Bottlenecks (by ms/frame)\n\n| Rank | Category | Measured ms | % of 33.33ms | Evidence |\n|---:|---|---:|---:|---|\n");
+        for b in &r.performance.ranked_bottlenecks {
+            let _ = writeln!(
+                s,
+                "| #{} | {} | {:.2} ms | {:.1}% | {} |",
+                b.rank, b.category, b.measured_ms, b.pct_of_33ms_budget, b.evidence
+            );
+        }
+        s.push('\n');
+    }
+    s
+}
+
 pub fn write_diff_formats(diff: &BuildDiffReport, out_dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
     std::fs::create_dir_all(out_dir)?;
     let json_path = out_dir.join(format!("{stem}.json"));
@@ -177,6 +294,34 @@ fn render_csv(r: &ValidatorReport) -> String {
         r.pipelines.required_drawn_or_compute,
         r.pipelines.speculative_unused
     );
+    for c in &r.performance.categories {
+        let _ = writeln!(
+            out,
+            "PerfCategory,{},{},{},{},{},{:.2}",
+            csv_cell(&c.category),
+            csv_cell(if c.exclude_from_world { "Excluded from world FPS" } else { "World gameplay" }),
+            if c.is_per_frame { "per-frame" } else { "coarse" },
+            "30.0 FPS / 33.33 ms",
+            csv_cell(&format!(
+                "ren={:.1} pres={:.1} disp={:.1} gen={:.1}",
+                c.rendered_fps.unwrap_or(0.0),
+                c.presented_fps.unwrap_or(0.0),
+                c.displayed_fps.unwrap_or(0.0),
+                c.generated_fps.unwrap_or(0.0)
+            )),
+            c.avg_frame_ms.unwrap_or(0.0)
+        );
+    }
+    for b in &r.performance.ranked_bottlenecks {
+        let _ = writeln!(
+            out,
+            "Bottleneck,rank_{},{},measured,<33.33ms,{},{:.3}",
+            b.rank,
+            csv_cell(&b.category),
+            csv_cell(&b.evidence),
+            b.measured_ms
+        );
+    }
     out
 }
 
@@ -231,6 +376,41 @@ fn render_html(r: &ValidatorReport) -> String {
         0.0
     };
 
+    let cat_rows: String = r
+        .performance
+        .categories
+        .iter()
+        .map(|c| {
+            let f = |v: Option<f64>| v.map_or_else(|| "Unverified".into(), |x| format!("{x:.1}"));
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc_html(&c.category),
+                if c.exclude_from_world { "No (Excluded)" } else { "Yes" },
+                c.sample_count,
+                f(c.rendered_fps),
+                f(c.presented_fps),
+                f(c.displayed_fps),
+                f(c.generated_fps),
+                c.avg_frame_ms.map_or_else(|| "Unverified".into(), |x| format!("{x:.2} ms")),
+            )
+        })
+        .collect();
+    let bn_rows: String = r
+        .performance
+        .ranked_bottlenecks
+        .iter()
+        .map(|b| {
+            format!(
+                "<tr><td>#{}</td><td>{}</td><td>{:.2} ms</td><td>{:.1}%</td><td>{}</td></tr>",
+                b.rank,
+                esc_html(&b.category),
+                b.measured_ms,
+                b.pct_of_33ms_budget,
+                esc_html(&b.evidence)
+            )
+        })
+        .collect();
+
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Luffy Validator Report - {id}</title>
@@ -252,7 +432,12 @@ th,td{{border-bottom:1px solid #2b2621;padding:8px;text-align:left}} th{{color:#
   <div class="card"><div>VRAM / DXGI Budget</div><h2>{vu:.0} / {vb:.0} MiB</h2><div class="bar-wrap"><div class="bar-fill"></div></div></div>
   <div class="card"><div>Performance (33.33ms Target)</div><h2>{fps}</h2><div>{bn}</div></div>
 </div>
+<p><b>Diagnosis:</b> {diag}</p>
 {rt_bars}
+<h2>Gameplay Performance Categories (Menus &amp; Loading Excluded From World FPS)</h2>
+<table><thead><tr><th>Category</th><th>World?</th><th>Samples</th><th>Rendered</th><th>Presented</th><th>Displayed</th><th>Generated</th><th>Avg Frame</th></tr></thead><tbody>{cat_rows}</tbody></table>
+<h2>Ranked Bottlenecks (ms/frame)</h2>
+<table><thead><tr><th>Rank</th><th>Bottleneck</th><th>Measured</th><th>% 33.33ms</th><th>Evidence</th></tr></thead><tbody>{bn_rows}</tbody></table>
 <h2>Pipeline Compilation Summary</h2>
 <p>Discovered: <b>{pd}</b> | Unique Keys: <b>{pu}</b> | Required/Compute: <b>{pr}</b> | Speculative: <b>{ps}</b> | Cached Blobs: <b>{pb}</b> ({pbm:.1} MiB)</p>
 <p>{p88}</p>
@@ -279,6 +464,9 @@ th,td{{border-bottom:1px solid #2b2621;padding:8px;text-align:left}} th{{color:#
         vb = r.memory.dxgi_budget_mb,
         fps = r.performance.rendered_fps.map_or_else(|| "Unverified (no live capture)".into(), |v| format!("{v:.1} rendered FPS")),
         bn = esc_html(&r.performance.bottleneck),
+        diag = esc_html(&r.performance.world_low_fps_diagnosis),
+        cat_rows = if cat_rows.is_empty() { "<tr><td colspan=\"8\">No live gameplay samples captured yet.</td></tr>".into() } else { cat_rows },
+        bn_rows = if bn_rows.is_empty() { "<tr><td colspan=\"5\">No measured runtime bottlenecks yet.</td></tr>".into() } else { bn_rows },
         pd = r.pipelines.total_discovered,
         pu = r.pipelines.unique_keys,
         pr = r.pipelines.required_drawn_or_compute,

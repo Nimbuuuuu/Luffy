@@ -388,6 +388,88 @@ fn validator_stop(state: State<'_, Launcher>) -> Reply<()> {
 }
 
 #[tauri::command]
+async fn validator_auto_discover(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<serde_json::Value> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(validator::auto_discover(&base, &config)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn validator_install_presentmon(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+) -> Reply<String> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply(validator::install_presentmon(&base, &larp_exe).map(|p| p.display().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn validator_start_capture(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    request: validator::CaptureStartRequest,
+) -> Reply<()> {
+    reply(validator::start_capture(
+        app,
+        state.validator.clone(),
+        state.runner.clone(),
+        state.base.clone(),
+        request,
+    ))
+}
+
+#[tauri::command]
+fn validator_mark_scene(
+    state: State<'_, Launcher>,
+    scene: String,
+) -> Reply<()> {
+    reply(validator::mark_scene(&state.validator, &scene, "manual_marker"))
+}
+
+#[tauri::command]
+fn validator_stop_capture(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+) -> Reply<()> {
+    reply(validator::stop_capture(
+        app,
+        state.validator.clone(),
+        state.runner.clone(),
+        state.base.clone(),
+    ))
+}
+
+#[tauri::command]
+fn validator_generate_template(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    kind: String,
+    destination: PathBuf,
+) -> Reply<()> {
+    reply(validator::generate_template(&state.base, &larp_exe, &kind, &destination))
+}
+
+#[tauri::command]
+fn validator_export_bundle(
+    state: State<'_, Launcher>,
+    report_path: Option<PathBuf>,
+    destination: PathBuf,
+) -> Reply<String> {
+    reply(
+        validator::export_diagnostic_bundle(&state.base, report_path.as_deref(), &destination)
+            .map(|p| p.display().to_string()),
+    )
+}
+
+#[tauri::command]
 async fn validator_compare_images(
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
@@ -659,6 +741,13 @@ fn main() {
             validator_profiles,
             validator_start,
             validator_stop,
+            validator_auto_discover,
+            validator_install_presentmon,
+            validator_start_capture,
+            validator_mark_scene,
+            validator_stop_capture,
+            validator_generate_template,
+            validator_export_bundle,
             validator_compare_images,
             validator_compare_builds,
             validator_list_reports,

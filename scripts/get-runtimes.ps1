@@ -16,7 +16,7 @@ Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$Destination = (Join-Path $PSScriptRoot '..'),
-    [ValidateSet('D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3')]
+    [ValidateSet('D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3', 'PresentMon')]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
     [switch]$Help
 )
@@ -145,6 +145,13 @@ $runtimes = @{
         Files = @(
             (New-RuntimeFile 'SDL3.dll' '66844F10251CC1C10619ED5D8E4E3224F564900EE6D69BA87D63DE782ADDAE40')
             (New-RuntimeFile 'sdl3-license.txt' '1C040B8271B37E5076359F8FD54240E371114112924D2DF81EF87C7D6A1DFDFD' 'LICENSE.txt')
+        )
+    }
+    PresentMon = @{
+        Label = 'Intel PresentMon 2.6.1'
+        Base = 'https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1'
+        Files = @(
+            (New-RuntimeFile 'PresentMon-2.6.1-x64.exe' '809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A')
         )
     }
 }

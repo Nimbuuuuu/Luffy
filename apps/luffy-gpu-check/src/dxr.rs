@@ -451,7 +451,7 @@ void main() {
     if res2.hit0_status != 1 || (res2.hit0_t - 3.5).abs() > 1e-4 {
         bail!("DXR TLAS PERFORM_UPDATE failed: expected t=3.5, got {res2:?}");
     }
-    println!(
+    crate::outln!(
         "[PASS] dxr_rayquery_and_tlas_update (tier={}, t=2.0->3.5, mask_filter=OK, shadow=OK, refl_dot={:.4})",
         ctx.raytracing_tier, res2.refl_dot
     );

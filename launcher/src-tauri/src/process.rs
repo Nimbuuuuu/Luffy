@@ -64,6 +64,17 @@ struct Active {
 #[derive(Clone, Default)]
 pub struct Runner {
     active: Arc<Mutex<Active>>,
+    validator_launch: Arc<Mutex<Option<(PathBuf, Vec<(String, String)>)>>>,
+}
+
+impl Runner {
+    pub fn set_validator_launch(&self, cfg: Option<(PathBuf, Vec<(String, String)>)>) {
+        *self.validator_launch.lock().unwrap() = cfg;
+    }
+
+    pub fn active_pid(&self) -> Option<u32> {
+        self.active.lock().unwrap().child.as_ref().map(Child::id)
+    }
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -954,8 +965,20 @@ impl Runner {
             config.launch.dlss_int8 = "off".into();
             config.launch.dlss_preset = DEFAULT.into();
         }
-        let first = prepare_command(&config, &root, kind)?;
+        let mut first = prepare_command(&config, &root, kind)?;
         if kind == Kind::Play {
+            let vcfg = self.validator_launch.lock().unwrap().clone();
+            if let Some((telemetry_log, extra_env)) = vcfg {
+                if let Some(parent) = telemetry_log.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                first
+                    .env("LARP_VALIDATOR_LOG", telemetry_log)
+                    .env("LARP_VALIDATOR_GPU_PASSES", "1");
+                for (k, v) in extra_env {
+                    first.env(k, v);
+                }
+            }
             settings::save(&config.paths.data_dir, &changes)?;
         }
         let logs = base.join("logs");

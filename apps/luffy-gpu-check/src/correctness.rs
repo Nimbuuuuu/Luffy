@@ -131,7 +131,7 @@ fn test_texture_upload_readback_and_pitch(ctx: &GpuCtx) -> Result<()> {
             }
         }
     }
-    println!(
+    crate::outln!(
         "[PASS] texture_upload_readback_and_pitch (19x13x3, row_pitch={}B)",
         footprints[0].Footprint.RowPitch
     );
@@ -338,7 +338,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             bail!("FP16/FP32 mismatch at {i}: got {val}, expected {expected}");
         }
     }
-    println!("[PASS] format_conversion_and_fp16_fp32 (64 elements, R16G16B16A16_FLOAT + float16_t)");
+    crate::outln!("[PASS] format_conversion_and_fp16_fp32 (64 elements, R16G16B16A16_FLOAT + float16_t)");
     Ok(())
 }
 
@@ -531,7 +531,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             bail!("SM 6.6 ResourceDescriptorHeap / UAV sync mismatch at {i}: got {v}, expected {exp}");
         }
     }
-    println!("[PASS] descriptor_indexing_and_uav_sync (SM 6.6 ResourceDescriptorHeap + UAV RAW barrier)");
+    crate::outln!("[PASS] descriptor_indexing_and_uav_sync (SM 6.6 ResourceDescriptorHeap + UAV RAW barrier)");
     Ok(())
 }
 
@@ -649,7 +649,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             );
         }
     }
-    println!("[PASS] wave_operations (WaveSize=32, WaveActiveSum=528, WaveActiveBallot=0x55555555)");
+    crate::outln!("[PASS] wave_operations (WaveSize=32, WaveActiveSum=528, WaveActiveBallot=0x55555555)");
     Ok(())
 }
 
@@ -866,7 +866,7 @@ void main() {
     if out[1][0].abs() > 0.01 || (out[1][1] - 1.0).abs() > 0.01 {
         bail!("Mip 1 mismatch: {:?}", out[1]);
     }
-    println!("[PASS] mipmap_sampling (mip0=[1,0,0,1], mip1=[0,1,0,1])");
+    crate::outln!("[PASS] mipmap_sampling (mip0=[1,0,0,1], mip1=[0,1,0,1])");
     Ok(())
 }
 
@@ -1069,6 +1069,6 @@ float4 main(PSIn input) : SV_TARGET { return input.col; }
     if px[0] != 0 || (px[1] as i32 - 128).abs() > 2 || (px[2] as i32 - 128).abs() > 2 {
         bail!("Alpha blend + depth test failed: got RGBA={px:?}, expected [0, ~128, ~128, 255]");
     }
-    println!("[PASS] alpha_blending_and_depth (glass-over-opaque RGBA={px:?})");
+    crate::outln!("[PASS] alpha_blending_and_depth (glass-over-opaque RGBA={px:?})");
     Ok(())
 }

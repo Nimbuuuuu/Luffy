@@ -51,11 +51,32 @@ pub fn run_all(ctx: &GpuCtx, runtime_log: Option<&Path>, validator_jsonl: Option
     let mut quality_reasons = Vec::new();
     let mut leak_suspected = false;
 
+    let mut log_moved_mb = 0u64;
+    let mut log_no_room = 0u64;
+    let mut log_card_peak_mb = 0u32;
+
     // Inspect optional runtime logs + JSONL validator telemetry.
     if let Some(log) = runtime_log
         && let Ok(txt) = std::fs::read_to_string(log)
     {
         for line in txt.lines() {
+            if line.contains("card memory summary") {
+                if let Some(lvl) = extract_u32_after(line, "level=") {
+                    live_max_pressure_level = live_max_pressure_level.max(lvl);
+                    if lvl > 0 {
+                        live_pressure_events += 1;
+                    }
+                }
+                if let Some(cm) = extract_u32_after(line, "card_mb=") {
+                    log_card_peak_mb = log_card_peak_mb.max(cm);
+                }
+                if let Some(mv) = extract_u32_after(line, "moved_mb=") {
+                    log_moved_mb = log_moved_mb.max(u64::from(mv));
+                }
+                if let Some(nr) = extract_u32_after(line, "no_room=") {
+                    log_no_room = log_no_room.max(u64::from(nr));
+                }
+            }
             if line.contains("streaming pressure:") {
                 live_pressure_events += 1;
                 if let Some(lvl) = extract_u32_after(line, "level=") {
@@ -72,6 +93,12 @@ pub fn run_all(ctx: &GpuCtx, runtime_log: Option<&Path>, validator_jsonl: Option
                 leak_suspected = true;
             }
         }
+    }
+    if log_moved_mb > 1024 || log_no_room > 500 {
+        quality_reasons.push(format!(
+            "Heavy live CardMem pressure observed in log (card_peak={} MiB, moved={} MiB, no_room={}, max_level={})",
+            log_card_peak_mb, log_moved_mb, log_no_room, live_max_pressure_level
+        ));
     }
 
     if let Some(jsonl) = validator_jsonl

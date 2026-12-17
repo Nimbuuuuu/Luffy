@@ -64,7 +64,10 @@ pub fn compare_reports(baseline_path: &Path, candidate_path: &Path) -> Result<Bu
     push_num("Memory", "Shared GPU Memory Spill", &["memory", "sharedUsedMb"], false, " MiB", 16.0);
     push_num("Memory", "Private Process Commit", &["memory", "processPrivateCommitMb"], false, " MiB", 32.0);
     push_num("Performance", "Rendered FPS", &["performance", "renderedFps"], true, " fps", 0.5);
+    push_num("Performance", "Presented FPS", &["performance", "presentedFps"], true, " fps", 0.5);
+    push_num("Performance", "Displayed FPS", &["performance", "displayedFps"], true, " fps", 0.5);
     push_num("Performance", "Average Frame Time", &["performance", "avgFrameMs"], false, " ms", 0.5);
+    push_num("Performance", "Live RT Passes", &["performance", "rtPassMs"], false, " ms", 0.25);
     push_num("Performance", "1% Low FPS", &["performance", "low1PctFps"], true, " fps", 0.5);
     push_num("Performance", "P95 Frame Time", &["performance", "p95FrameMs"], false, " ms", 0.5);
     push_num("Performance", "P99 Frame Time", &["performance", "p99FrameMs"], false, " ms", 0.5);

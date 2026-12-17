@@ -9,11 +9,11 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 use crate::model::{MatrixCell, MatrixReport, TestStatus};
 
-pub const RESOLUTIONS: [&str; 5] = ["1280x720", "1920x1080", "2560x1440", "2560x1600", "3840x2160"];
+pub const RESOLUTIONS: [&str; 4] = ["1280x720", "1920x1080", "2560x1440", "3840x2160"];
 pub const CONSOLES: [&str; 2] = ["series-s", "series-x"];
 pub const RT_STATES: [&str; 2] = ["hardware", "off"];
 pub const RECONSTRUCTIONS: [(&str, &str, &str); 5] = [
-    ("native", "dlss", "native"),
+    ("native", "off", "native"),
     ("title_taau", "off", "default"),
     ("dlss_quality", "dlss", "quality"),
     ("dlss_balanced", "dlss", "balanced"),
@@ -71,15 +71,22 @@ pub fn run_matrix(
     let mut cells = if full_plan {
         build_full_matrix_plan(&iso_root)
     } else {
-        // Representative matrix spanning every resolution, console, RT on/off, reconstruction, FG, cache state
+        // Controlled baseline matrix: FG=off on all baseline comparisons across 720p/1080p/1440p/4K,
+        // RT on vs off (accuracy preserves RT=hardware), and Native vs Original TAAU vs DLSS modes.
         let samples = [
+            ("1280x720", "series-s", "hardware", "title_taau", "off", "warm"),
             ("1280x720", "series-s", "hardware", "native", "off", "warm"),
-            ("1920x1080", "series-s", "hardware", "title_taau", "off", "cold"),
             ("1920x1080", "series-s", "hardware", "title_taau", "off", "warm"),
-            ("1920x1080", "series-s", "off", "dlss_quality", "off", "warm"),
-            ("2560x1440", "series-s", "hardware", "dlss_balanced", "off", "warm"),
-            ("2560x1600", "series-x", "hardware", "dlss_performance", "2x", "warm"),
-            ("3840x2160", "series-x", "hardware", "title_taau", "off", "cold"),
+            ("1920x1080", "series-s", "hardware", "native", "off", "warm"),
+            ("1920x1080", "series-s", "off", "title_taau", "off", "warm"),
+            ("1920x1080", "series-s", "hardware", "dlss_quality", "off", "warm"),
+            ("1920x1080", "series-s", "hardware", "dlss_balanced", "off", "warm"),
+            ("1920x1080", "series-s", "hardware", "dlss_performance", "off", "warm"),
+            ("2560x1440", "series-s", "hardware", "title_taau", "off", "warm"),
+            ("2560x1440", "series-x", "hardware", "dlss_quality", "off", "warm"),
+            ("3840x2160", "series-x", "hardware", "title_taau", "off", "warm"),
+            ("3840x2160", "series-x", "hardware", "native", "off", "warm"),
+            ("3840x2160", "series-x", "off", "title_taau", "off", "warm"),
             ("3840x2160", "series-x", "hardware", "dlss_quality", "off", "warm"),
         ];
         samples
@@ -168,10 +175,14 @@ fn execute_standalone_cell(ctx: &GpuCtx, cell: &mut MatrixCell) {
     match res {
         Ok(()) => {
             cell.status = TestStatus::Pass;
-            cell.frame_ms = Some(elapsed);
-            cell.rendered_fps = Some(1000.0 / elapsed.max(0.01));
+            // Never report synthetic RTV clear duration as gameplay FPS!
+            cell.frame_ms = None;
+            cell.rendered_fps = None;
             cell.vram_used_mb = mem.map(|m| m.vram_used_mb);
-            cell.detail = format!("Standalone GPU target alloc+clear ({rw}x{rh} internal for {} out)", cell.resolution);
+            cell.detail = format!(
+                "Isolated RTV sanity ({rw}x{rh} internal for {} out) finished in {elapsed:.2} ms; gameplay FPS requires live capture",
+                cell.resolution
+            );
         }
         Err(e) => {
             cell.status = TestStatus::Fail;
@@ -193,18 +204,17 @@ fn execute_live_cell(cell: &mut MatrixCell, exe: &Path, game_dir: &Path) {
         return;
     }
 
-    let (up, mode) = match cell.reconstruction.as_str() {
-        "native" => ("dlss", "native"),
-        "dlss_quality" => ("dlss", "quality"),
-        "dlss_balanced" => ("dlss", "balanced"),
-        "dlss_performance" => ("dlss", "performance"),
-        _ => ("off", "default"),
+    let (up, mode, scale_override) = match cell.reconstruction.as_str() {
+        "native" => ("off", "default", Some("1/1")),
+        "dlss_quality" => ("dlss", "quality", None),
+        "dlss_balanced" => ("dlss", "balanced", None),
+        "dlss_performance" => ("dlss", "performance", None),
+        _ => ("off", "default", None),
     };
 
     let t0 = Instant::now();
-    // Run bounded isolated validation invocation without touching user config dir.
-    let status = Command::new(exe)
-        .arg("run")
+    let mut cmd = Command::new(exe);
+    cmd.arg("run")
         .arg(&game_exe)
         .arg("--console")
         .arg(&cell.console_profile)
@@ -217,7 +227,11 @@ fn execute_live_cell(cell: &mut MatrixCell, exe: &Path, game_dir: &Path) {
         .env("LARP_UPSCALER_SCALE", mode)
         .env("LARP_FRAME_GENERATION", &cell.frame_gen)
         .env("LARP_VALIDATOR_LOG", &v_log)
-        .status();
+        .env("LARP_VALIDATOR_GPU_PASSES", "1");
+    if let Some(sc) = scale_override {
+        cmd.env("LARP_TITLE_RENDER_SCALE", sc);
+    }
+    let status = cmd.status();
 
     match status {
         Ok(st) if st.success() => {
@@ -249,8 +263,8 @@ mod tests {
     fn matrix_enumerates_exact_combinations_and_isolates_directories() {
         let root = Path::new("C:/temp/iso");
         let plan = build_full_matrix_plan(root);
-        // 5 res * 2 consoles * 2 RT * 5 recon * 2 FG * 2 cache = 400 isolated combinations
-        assert_eq!(plan.len(), 400);
+        // 4 res * 2 consoles * 2 RT * 5 recon * 2 FG * 2 cache = 320 isolated combinations
+        assert_eq!(plan.len(), 320);
         for cell in &plan {
             assert!(cell.isolated_data_dir.contains(&cell.id));
             assert!(cell.isolated_cache_dir.contains(&cell.id));

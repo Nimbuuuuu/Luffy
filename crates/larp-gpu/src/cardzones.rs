@@ -116,7 +116,10 @@ pub(crate) fn times() -> bool {
 #[cold]
 #[inline(never)]
 fn times_init(on: &OnceLock<bool>) -> bool {
-    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *on.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0")
+            || crate::validator::gpu_passes_enabled()
+    })
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -945,6 +948,28 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if crate::validator::enabled() {
+        let mut rt_ms = 0.0f64;
+        let top: Vec<(String, &'static str, f64, f64, f64, bool)> = all
+            .iter()
+            .take(30)
+            .map(|(pass_ms, stretches, longest_ms, name)| {
+                let queue = if name.ends_with(" (compute queue)") { "Compute" } else { "Graphics" };
+                let is_rt = crate::bvh::WALKERS
+                    .iter()
+                    .any(|(hash, wname)| name.contains(hash) || name.contains(wname));
+                if is_rt {
+                    rt_ms += *pass_ms;
+                }
+                (name.clone(), queue, *pass_ms, *stretches, *longest_ms, is_rt)
+            })
+            .collect();
+        let top_refs: Vec<(&str, &str, f64, f64, f64, bool)> = top
+            .iter()
+            .map(|(n, q, m, s, l, r)| (n.as_str(), *q, *m, *s, *l, *r))
+            .collect();
+        crate::validator::emit_gpu_pass_summary(frames, queues[0].0, queues[1].0, rt_ms, &top_refs);
+    }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();

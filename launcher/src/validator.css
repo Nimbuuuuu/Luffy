@@ -70,9 +70,14 @@
   color: var(--fg-muted);
 }
 
-.val-badge.pass, .val-badge.verified {
+.val-badge.pass, .val-badge.verified, .val-badge.verified_console_measurement, .val-badge.improvement {
   color: #46d972;
   background: color-mix(in srgb, #46d972 14%, transparent);
+}
+
+.val-badge.luffy_runtime_setting {
+  color: #6ab7ff;
+  background: color-mix(in srgb, #6ab7ff 15%, transparent);
 }
 
 .val-badge.fail, .val-badge.regression {
@@ -83,6 +88,42 @@
 .val-badge.unverified, .val-badge.inferred, .val-badge.unknown {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.val-capture-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+
+.val-marker-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.val-disclosure summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg-muted);
+  padding: 8px 14px;
+}
+
+.val-diagnosis {
+  padding: 12px 14px;
+  border-radius: var(--r);
+  border: 1px solid var(--border);
+  background: var(--raise);
+  font-size: 13px;
+  line-height: 1.45;
 }
 
 .val-table {

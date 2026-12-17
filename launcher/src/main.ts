@@ -90,10 +90,12 @@ import type {
 import { backendText } from './backend-text'
 import { esc, navigationIndex, renderChoices, renderSwitch } from './ui'
 import {
+  CaptureStatusEvent,
   ValidatorRunStatus,
   ensureValidatorLoaded,
   handleValidatorClick,
   handleValidatorInputChange,
+  onValidatorCaptureEvent,
   onValidatorStatusEvent,
   renderValidator,
 } from './validator'
@@ -4965,6 +4967,16 @@ async function main(): Promise<void> {
     }),
     listen<ValidatorRunStatus>('validator-status', ({ payload }) => {
       onValidatorStatusEvent(
+        payload,
+        () => {
+          if (tab === 'Validator') renderPane()
+          updateChrome()
+        },
+        (msg, err) => setNotice(msg, err),
+      )
+    }),
+    listen<CaptureStatusEvent>('validator-capture-status', ({ payload }) => {
+      onValidatorCaptureEvent(
         payload,
         () => {
           if (tab === 'Validator') renderPane()
