@@ -1254,5 +1254,8 @@ export default {
   "−1 Level": "降低 1 级",
   "−2 Levels": "降低 2 级",
   "Validator": "验证器",
-  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Xbox 精度、DXR、管线、显存与帧步调"
+  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Xbox 精度、DXR、管线、显存与帧步调",
+  "Matches your monitor (capped at 2560×1600 on >4K DSR); pick a Resolution above to override.": "匹配您的显示器（大于 4K DSR 时上限为 2560×1600）；可在上方手动选择分辨率以覆盖。",
+  "Explicit Resolution overrides Ultrawide auto-sizing.": "显式分辨率设置会覆盖超宽屏自动尺寸。",
+  "Inactive while Upscaler is Game Default (TAAU); choose DLSS, Auto, FSR, or XeSS.": "超分辨率为游戏默认（TAAU）时未启用；请选择 DLSS、自动、FSR 或 XeSS。"
 } satisfies Record<string, string>

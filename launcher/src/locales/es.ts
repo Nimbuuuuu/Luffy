@@ -1053,5 +1053,8 @@ export default {
   "−1 Level": "−1 nivel",
   "−2 Levels": "−2 niveles",
   "Validator": "Validador",
-  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Precisión Xbox, DXR, pipelines, memoria y ritmo de fotogramas"
+  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Precisión Xbox, DXR, pipelines, memoria y ritmo de fotogramas",
+  "Matches your monitor (capped at 2560×1600 on >4K DSR); pick a Resolution above to override.": "Ajusta al monitor (limitado a 2560×1600 en DSR >4K); elige una resolución arriba para anularlo.",
+  "Explicit Resolution overrides Ultrawide auto-sizing.": "La resolución explícita anula el ajuste automático Ultrawide.",
+  "Inactive while Upscaler is Game Default (TAAU); choose DLSS, Auto, FSR, or XeSS.": "Inactivo mientras el reescalador sea Predeterminado del juego (TAAU); elige DLSS, Auto, FSR o XeSS."
 } satisfies Record<string, string>

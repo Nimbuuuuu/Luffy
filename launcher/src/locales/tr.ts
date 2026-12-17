@@ -1053,5 +1053,8 @@ export default {
   "−1 Level": "−1 seviye",
   "−2 Levels": "−2 seviye",
   "Validator": "Doğrulayıcı",
-  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Xbox doğruluğu, DXR, ardışık düzenler, bellek ve kare zamanlaması"
+  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Xbox doğruluğu, DXR, ardışık düzenler, bellek ve kare zamanlaması",
+  "Matches your monitor (capped at 2560×1600 on >4K DSR); pick a Resolution above to override.": "Monitörünüze uyar (>4K DSR'da en fazla 2560×1600); geçersiz kılmak için yukarıdan bir çözünürlük seçin.",
+  "Explicit Resolution overrides Ultrawide auto-sizing.": "Açıkça seçilen çözünürlük Ultrawide otomatik boyutlandırmayı geçersiz kılar.",
+  "Inactive while Upscaler is Game Default (TAAU); choose DLSS, Auto, FSR, or XeSS.": "Ölçekleyici Oyun Varsayılanı (TAAU) iken etkin değildir; DLSS, Oto, FSR veya XeSS seçin."
 } satisfies Record<string, string>

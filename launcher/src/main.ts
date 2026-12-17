@@ -1313,6 +1313,12 @@ function renderQuickGraphicsInner(): string {
         <div class="quick-pair">${control}</div>
       </div>`
 
+  const resHint = config.launch.ultrawide
+    ? config.launch.resolution === 'default'
+      ? t('Matches your monitor (capped at 2560×1600 on >4K DSR); pick a Resolution above to override.')
+      : t('Explicit Resolution overrides Ultrawide auto-sizing.')
+    : t('Size of the game window.')
+
   return `
     <div class="quick-grid">
       ${row(
@@ -1323,7 +1329,7 @@ function renderQuickGraphicsInner(): string {
           { value: 'series-x', label: 'Series X' },
         ]),
       )}
-      ${row(t('Resolution'), t('Size of the game window.'), renderResolutionSelectHtml('quick-resolution'))}
+      ${row(t('Resolution'), resHint, renderResolutionSelectHtml('quick-resolution'))}
       ${row(
         t('Upscaler'),
         displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
@@ -1334,11 +1340,13 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
-          : !fgOff && gen === 'fsr'
-            ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
-            : t('Adds extra frames for smoother motion.'),
+        !fgOff && up === 'off'
+          ? t('Inactive while Upscaler is Game Default (TAAU); choose DLSS, Auto, FSR, or XeSS.')
+          : !fgOff && gen === 'xess' && !isIntelGpu()
+            ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
+            : !fgOff && gen === 'fsr'
+              ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
+              : t('Adds extra frames for smoother motion.'),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
@@ -1483,6 +1491,9 @@ function renderTitleSettingRow(def: Definition): string {
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
   const desc = dim.disabled && dim.offHint ? dim.offHint
+    : def.key === 'frame_generation' && settingValue('upscaler') === 'off'
+      && settingValue('frame_generation') !== 'default' && settingValue('frame_generation') !== 'off'
+      ? 'Inactive while Upscaler is Game Default (TAAU); choose DLSS, Auto, FSR, or XeSS.'
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
       : friendlyDescriptions[def.key] ?? def.description

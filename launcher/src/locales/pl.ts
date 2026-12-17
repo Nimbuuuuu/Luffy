@@ -1053,5 +1053,8 @@ export default {
   "−1 Level": "−1 poziom",
   "−2 Levels": "−2 poziomy",
   "Validator": "Walidator",
-  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Dokładność Xbox, DXR, potoki, pamięć i taktowanie klatek"
+  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Dokładność Xbox, DXR, potoki, pamięć i taktowanie klatek",
+  "Matches your monitor (capped at 2560×1600 on >4K DSR); pick a Resolution above to override.": "Dopasowuje do monitora (limit 2560×1600 przy DSR >4K); wybierz rozdzielczość powyżej, aby nadpisać.",
+  "Explicit Resolution overrides Ultrawide auto-sizing.": "Jawnie wybrana rozdzielczość nadpisuje automatyczne skalowanie Ultrawide.",
+  "Inactive while Upscaler is Game Default (TAAU); choose DLSS, Auto, FSR, or XeSS.": "Nieaktywne, gdy skaler jest ustawiony na Domyślny gry (TAAU); wybierz DLSS, Auto, FSR lub XeSS."
 } satisfies Record<string, string>

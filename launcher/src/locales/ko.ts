@@ -1269,5 +1269,8 @@ export default {
   "−1 Level": "−1단계",
   "−2 Levels": "−2단계",
   "Validator": "검증기",
-  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Xbox 정확도, DXR, 파이프라인, 메모리 및 프레임 페이싱"
+  "Xbox accuracy, DXR, pipelines, memory & frame pacing": "Xbox 정확도, DXR, 파이프라인, 메모리 및 프레임 페이싱",
+  "Matches your monitor (capped at 2560×1600 on >4K DSR); pick a Resolution above to override.": "모니터에 맞춥니다(>4K DSR에서는 최대 2560×1600으로 제한); 위에서 해상도를 직접 선택해 재정의하세요.",
+  "Explicit Resolution overrides Ultrawide auto-sizing.": "명시적 해상도는 울트라와이드 자동 크기 조정을 재정의합니다.",
+  "Inactive while Upscaler is Game Default (TAAU); choose DLSS, Auto, FSR, or XeSS.": "업스케일러가 게임 기본값(TAAU)일 때는 비활성화됩니다. DLSS, 자동, FSR 또는 XeSS를 선택하세요."
 } satisfies Record<string, string>
