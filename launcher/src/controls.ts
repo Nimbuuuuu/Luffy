@@ -239,7 +239,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
-    description: 'Loads faster but new areas may stutter the first time.',
+    description: 'Recommended. Loads drawn pipelines first, queues the rest in background, and evicts idle PSOs.',
     control: 'toggle',
   },
   {
@@ -330,6 +330,337 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'viceCityPack',
     label: 'Vice City Pack',
     description: 'Enable if you own this pack.',
+    control: 'toggle',
+  },
+  {
+    key: 'uwFov',
+    label: 'Ultrawide FOV Scale',
+    description: 'Multiplies horizontal camera FOV when Ultrawide is active (1.00 leaves unchanged).',
+    control: 'decimal',
+    min: 0.5,
+    max: 2.0,
+    placeholder: '1.00',
+    unit: '×',
+  },
+  {
+    key: 'uwHudScale',
+    label: 'Ultrawide HUD Scale',
+    description: 'Scales in-game HUD and pause menus (minimum 0.80 to prevent clipped labels).',
+    control: 'decimal',
+    min: 0.8,
+    max: 2.0,
+    placeholder: '1.00',
+    unit: '×',
+  },
+  {
+    key: 'uwBorderless',
+    label: 'Ultrawide Borderless Mode',
+    description: 'Controls aspect-ratio fitting or stretching when borderless fullscreen is enabled.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['off', 'Off'],
+      ['fit', 'Fit aspect'],
+      ['stretch', 'Stretch to fill'],
+    ],
+  },
+  {
+    key: 'uwLoadingArt',
+    label: 'Loading Screen Framing',
+    description: 'Choose whether loading screens keep 16:9 margins or crop to fill ultrawide displays.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['fit', 'Fit 16:9'],
+      ['fill', 'Fill screen'],
+    ],
+  },
+  {
+    key: 'hdrPaperWhite',
+    label: 'HDR UI Paper White',
+    description: 'SDR UI luminance on HDR10 output (80 to 500 nits, default 150).',
+    control: 'integer',
+    min: 80,
+    max: 500,
+    placeholder: '150',
+    unit: 'nits',
+  },
+  {
+    key: 'hdrMaxNits',
+    label: 'HDR Peak Luminance',
+    description: 'Display peak brightness limit in nits (200 to 10000). Leave blank for monitor EDID.',
+    control: 'integer',
+    min: 200,
+    max: 10000,
+    placeholder: 'Auto',
+    unit: 'nits',
+  },
+  {
+    key: 'pipelineWorkers',
+    label: 'Shader Preload Workers',
+    description: 'CPU threads used during initial shader and pipeline preparation (1 to 64).',
+    control: 'integer',
+    min: 1,
+    max: 64,
+    placeholder: 'Auto',
+  },
+  {
+    key: 'inWorldPipelineWorkers',
+    label: 'In-World Pipeline Workers',
+    description: 'Background compilation threads once gameplay starts (lower reduces CPU contention).',
+    control: 'integer',
+    min: 1,
+    max: 32,
+    placeholder: 'Auto',
+  },
+  {
+    key: 'cpuCores',
+    label: 'CPU Core Placement',
+    description: 'Binds frame and title workers to high-performance cores or leaves scheduling to Windows.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['fast', 'Fast cores (P-cores)'],
+      ['title', 'Title worker preference'],
+      ['free', 'Unbound (Windows scheduler)'],
+    ],
+  },
+  {
+    key: 'bgEcores',
+    label: 'E-Core Background Offload',
+    description: 'Moves background decompression and late shader compilation onto efficiency cores.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['1', 'On'],
+      ['0', 'Off'],
+    ],
+  },
+  {
+    key: 'driverBgThreads',
+    label: 'Driver Background Threads',
+    description: 'Moves NVIDIA background compiler threads onto trailing logical cores during gameplay.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['low', 'Demote during gameplay'],
+      ['off', 'Off'],
+    ],
+  },
+  {
+    key: 'driverCacheTrim',
+    label: 'Driver Shader Cache Trim',
+    description: 'Reclaims cold NVIDIA DXCache working-set pages to lower system RAM footprint.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['1', 'Active (60s sweep)'],
+      ['report', 'Report only'],
+      ['0', 'Off'],
+    ],
+  },
+  {
+    key: 'deferLists',
+    label: 'Deferred Command Lists',
+    description: 'Records lightweight command tables and translates them in parallel on worker threads.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['1', 'On (parallel workers)'],
+      ['auto', 'Adaptive'],
+      ['0', 'Off (inline)'],
+    ],
+  },
+  {
+    key: 'thinThreads',
+    label: 'Command List Translator Threads',
+    description: 'Worker count for translating deferred command lists (1 to 32).',
+    control: 'integer',
+    min: 1,
+    max: 32,
+    placeholder: 'Auto',
+  },
+  {
+    key: 'submitAhead',
+    label: 'Submit-Ahead Queue Offload',
+    description: 'Moves GPU queue submission onto a dedicated layer thread to unblock the title.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['1', 'On'],
+      ['0', 'Off'],
+    ],
+  },
+  {
+    key: 'rtFastTrace',
+    label: 'RT BVH Fast-Trace Priority',
+    description: 'Prioritizes faster ray traversal on TLAS or static BLAS structures.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['tlas', 'TLAS only'],
+      ['all', 'TLAS + static BLAS'],
+      ['0', 'Off'],
+    ],
+  },
+  {
+    key: 'rtMinimize',
+    label: 'RT Memory Compaction',
+    description: 'Requests compact BVH layouts on non-updating BLAS geometry to save VRAM.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['auto', 'Auto (<9 GB VRAM)'],
+      ['on', 'Always compact'],
+      ['off', 'Off'],
+    ],
+  },
+  {
+    key: 'rtPositionsMb',
+    label: 'RT Vertex Positions Pool',
+    description: 'VRAM arena reserved for ray-tracing vertex position buffers (64 to 4095 MB).',
+    control: 'integer',
+    min: 64,
+    max: 4095,
+    placeholder: 'Auto',
+    unit: 'MB',
+  },
+  {
+    key: 'f16Native',
+    label: 'Shader FP16 Narrowing',
+    description: 'Uses compact native half-precision instructions or full FP32 emulation.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['1', 'Native FP16'],
+      ['0', 'Emulated FP32'],
+    ],
+  },
+  {
+    key: 'wideTiles',
+    label: 'Wide Tile Raster Coalescing',
+    description: 'Enables 64-bit wave mask optimization for compute tile dispatch.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['1', 'On'],
+      ['0', 'Off'],
+    ],
+  },
+  {
+    key: 'audioAsync',
+    label: 'Async Audio DSP & Opus',
+    description: 'Decodes compressed audio and DSP convolution on dedicated worker threads.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['1', 'On'],
+      ['0', 'Off'],
+    ],
+  },
+  {
+    key: 'audioPriority',
+    label: 'Time-Critical Audio Thread',
+    description: 'Raises Windows MMCSS Pro Audio priority to prevent crackles under heavy CPU load.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['1', 'On'],
+      ['0', 'Off'],
+    ],
+  },
+  {
+    key: 'audioBufferMs',
+    label: 'Audio Lead Buffer',
+    description: 'Headroom before hardware playback in milliseconds (60 to 500 ms).',
+    control: 'integer',
+    min: 60,
+    max: 500,
+    placeholder: '60',
+    unit: 'ms',
+  },
+  {
+    key: 'dsTouchpad',
+    label: 'DualSense Touchpad Mode',
+    description: 'Controls map button click regions and directional swipe gestures on PlayStation pads.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['full', 'Full (map & swipes)'],
+      ['map', 'Map button only'],
+      ['split', 'Split left / right click'],
+      ['off', 'Off'],
+    ],
+  },
+  {
+    key: 'dsTriggerRumble',
+    label: 'Adaptive Trigger Feel',
+    description: 'Select standard PS5 trigger effects or mirror motor rumble when triggers lack resistance.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['off', 'Native PS5 only'],
+      ['wall', 'Mirror motor rumble'],
+    ],
+  },
+  {
+    key: 'hapticsGainDb',
+    label: 'DualSense Haptics Gain',
+    description: 'Adjusts USB voice-coil actuator output strength (-24 to +24 dB, default -10).',
+    control: 'integer',
+    min: -24,
+    max: 24,
+    placeholder: '-10',
+    unit: 'dB',
+  },
+  {
+    key: 'mouseRawThread',
+    label: 'Raw Mouse Input Thread',
+    description: 'Uses a dedicated raw-input thread for lowest latency or game-window pump for mod hooks.',
+    control: 'select',
+    choices: [
+      ['default', 'Auto'],
+      ['1', 'Dedicated thread'],
+      ['0', 'Game window pump'],
+    ],
+  },
+  {
+    key: 'hidePadCursor',
+    label: 'Hide Mouse Cursor on Controller',
+    description: 'Automatically hides the menu mouse cursor as soon as gamepad input arrives.',
+    control: 'toggle',
+  },
+  {
+    key: 'logLevel',
+    label: 'Runtime Log Level',
+    description: 'Verbosity written to launcher.log during gameplay and shader preparation.',
+    control: 'select',
+    choices: [
+      ['info', 'Info (default)'],
+      ['debug', 'Debug (verbose)'],
+      ['warn', 'Warn (quiet)'],
+    ],
+  },
+  {
+    key: 'hitchThresholdMs',
+    label: 'Hitch Logging Threshold',
+    description: 'Logs detailed CPU/GPU stage timings whenever a frame exceeds this duration (0 disables).',
+    control: 'integer',
+    min: 0,
+    max: 2000,
+    placeholder: '65',
+    unit: 'ms',
+  },
+  {
+    key: 'inspectorHud',
+    label: 'Luffy Inspector HUD',
+    description: 'Arms hotkey bug capture (Ctrl+Alt+F8) and 30-second rolling runtime telemetry.',
+    control: 'toggle',
+  },
+  {
+    key: 'inspectorAnomalies',
+    label: 'Anomaly Frame Detector',
+    description: 'Flags black frames, bright spikes, and severe stutters automatically while Inspector is active.',
     control: 'toggle',
   },
 ]
@@ -467,8 +798,27 @@ export const graphicsTabFields: string[] = [
   'hidePipelineBanner',
 ]
 
+/** Ultrawide & HDR tuning fields shown under Graphics. */
+export const graphicsTuningFields: string[] = [
+  'uwFov',
+  'uwHudScale',
+  'uwBorderless',
+  'uwLoadingArt',
+  'hdrPaperWhite',
+  'hdrMaxNits',
+]
+
 /** DualSense options shown on the Controls page. */
 export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+
+/** Additional PlayStation & Mouse tuning controls shown under Controls. */
+export const controllerExtraFields: string[] = [
+  'hapticsGainDb',
+  'dsTouchpad',
+  'dsTriggerRumble',
+  'mouseRawThread',
+  'hidePadCursor',
+]
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [
@@ -499,16 +849,34 @@ export const upscalingTabFields: string[] = [
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
-/** Advanced tuning fields moved cleanly out of everyday tabs. */
-export const advancedEngineFields: string[] = [
+export const advancedDlssRtFields: string[] = [
   'dlssPreset',
   'dlssInt8',
   'upscaler_sharpener',
+  'rtFastTrace',
+  'rtMinimize',
+  'rtPositionsMb',
+  'f16Native',
+  'wideTiles',
   'asyncCompute',
+]
+
+export const advancedCpuPipelineFields: string[] = [
   'prepareMode',
   'lazyPipelines',
-  'gpuCrashDiagnostics',
+  'pipelineWorkers',
+  'inWorldPipelineWorkers',
   'subrenderWorkers',
+  'cpuCores',
+  'bgEcores',
+  'driverBgThreads',
+  'driverCacheTrim',
+  'deferLists',
+  'thinThreads',
+  'submitAhead',
+]
+
+export const advancedMemoryFields: string[] = [
   'mipBias',
   'streamBudget',
   'cardBudget',
@@ -519,6 +887,29 @@ export const advancedEngineFields: string[] = [
   'motion_blur_limit',
   'motion_blur_scale',
   'sync_interval',
+]
+
+export const advancedAudioFields: string[] = [
+  'audioAsync',
+  'audioPriority',
+  'audioBufferMs',
+]
+
+export const advancedDiagFields: string[] = [
+  'logLevel',
+  'hitchThresholdMs',
+  'inspectorHud',
+  'inspectorAnomalies',
+  'gpuCrashDiagnostics',
+]
+
+/** Advanced tuning fields moved cleanly out of everyday tabs. */
+export const advancedEngineFields: string[] = [
+  ...advancedDlssRtFields,
+  ...advancedCpuPipelineFields,
+  ...advancedMemoryFields,
+  ...advancedAudioFields,
+  ...advancedDiagFields,
 ]
 
 export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']

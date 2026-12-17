@@ -80,8 +80,9 @@ fn run(every: u64, trim: bool) {
         } else {
             0
         };
+        let low_ram_pressure = avail_phys_bytes().is_none_or(|p| p < (4 << 30));
         let mut skipped = 0;
-        if trim && !fresh.is_empty() {
+        if trim && !fresh.is_empty() && low_ram_pressure {
             for &view in &fresh {
                 let missed = take_out(view);
                 skipped += missed;
@@ -97,7 +98,9 @@ fn run(every: u64, trim: bool) {
             views.len(),
             mb(mapped),
             fresh.len(),
-            if trim {
+            if trim && !low_ram_pressure {
+                "left in (sufficient free RAM)".to_owned()
+            } else if trim {
                 if fresh.is_empty() {
                     "already trimmed".to_owned()
                 } else {
@@ -114,6 +117,37 @@ fn run(every: u64, trim: bool) {
             t0.elapsed().as_millis(),
         );
     }
+}
+
+fn avail_phys_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut mem = MemoryStatusEx {
+        dw_length: size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `mem.dw_length` matches `MemoryStatusEx`.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ull_avail_phys)
 }
 
 fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
@@ -377,30 +411,44 @@ fn resident(base: usize, len: usize) -> u64 {
     pages * PAGE as u64
 }
 
-/// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
-/// time with 2 ms between, each piece only while the range is still that
-/// view. Returns the pieces skipped (must be 0).
+/// Takes `[base, base + len)` out of the working set in bounded sub-chunks
+/// with yielding between steps so process working-set locks never stall frame
+/// threads, checking each [`PIECE`] while the range is still that view.
 fn take_out(view: &CacheView) -> u64 {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
+    const SUB_PIECE: usize = 8 << 20;
     let mut at = view.base;
     let Some(end) = view.base.checked_add(view.len) else {
         return view.len.div_ceil(PIECE) as u64;
     };
+    let fast_verified = allocation_info(view.base)
+        .is_some_and(|info| covers_piece(view, view.base, end - 1, &info))
+        && mapped_path(view.base).as_deref() == Some(view.path.as_str());
     let mut skipped = 0;
     while at < end {
         let n = PIECE.min(end - at);
-        if !still_view(view, at, at + n - 1)
-            || mapped_path(at).as_deref() != Some(view.path.as_str())
-        {
+        let valid = if fast_verified {
+            still_view(view, at, at + n - 1)
+        } else {
+            still_view(view, at, at + n - 1)
+                && mapped_path(at).as_deref() == Some(view.path.as_str())
+        };
+        if !valid {
             skipped += (end - at).div_ceil(PIECE) as u64;
             break;
         }
-        // SAFETY: a view of the process's own, checked just above; on memory
-        // that is not locked the call fails with ERROR_NOT_LOCKED and has
-        // taken the pages out of the working set.
-        unsafe { VirtualUnlock(at as *const _, n) };
+        let mut sub_at = at;
+        let sub_end = at + n;
+        while sub_at < sub_end {
+            let sub = SUB_PIECE.min(sub_end - sub_at);
+            // SAFETY: a view of the process's own, checked just above; on memory
+            // that is not locked the call fails with ERROR_NOT_LOCKED and has
+            // taken the pages out of the working set.
+            unsafe { VirtualUnlock(sub_at as *const _, sub) };
+            sub_at += sub;
+            std::thread::yield_now();
+        }
         at += n;
-        std::thread::sleep(Duration::from_millis(2));
     }
     skipped
 }

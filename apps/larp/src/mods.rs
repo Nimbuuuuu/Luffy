@@ -174,6 +174,14 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
         return;
     };
     let game_dir = game_dir.map(Path::to_path_buf);
+    if native.is_none() && custom.is_none() && let Some((w, h)) = explicit_resolution() {
+        tracing::info!(
+            width = w,
+            height = h,
+            "mods: explicit 16:9 LARP_RESOLUTION is set; skipping ultrawide auto_res monitor override"
+        );
+        return;
+    }
     let started = if let Some(res) = native {
         larp_ultrawide::start_native(dir, game_dir, res)
     } else {
@@ -209,9 +217,13 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
 /// mode list lacks it (3440x1440 or a 16:10 preset). These sizes need
 /// [`larp_ultrawide`]'s any-resolution patches, which this then starts
 /// with that size whatever the Ultrawide toggle says.
-fn unlisted_resolution() -> Option<(u32, u32)> {
+fn explicit_resolution() -> Option<(u32, u32)> {
     let text = std::env::var("LARP_RESOLUTION").ok()?;
-    let (w, h) = larp_game::settings::output_choice(&text)?;
+    larp_game::settings::output_choice(&text)
+}
+
+fn unlisted_resolution() -> Option<(u32, u32)> {
+    let (w, h) = explicit_resolution()?;
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 

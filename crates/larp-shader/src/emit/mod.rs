@@ -243,6 +243,23 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(all, |n| n & all)
 }
 
+pub(super) fn shadow_tiled_pairs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SHADOW_TILED_PAIRS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SHADOW_TILED_FORM").is_ok_and(|v| v.trim() == "pairs")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_SHADOW_TILED_PAIRS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 #[test]
 fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
@@ -803,15 +820,18 @@ pub fn emit(
     // `LARP_F16_NATIVE` (report or 1): the narrowings of the form that stands, counted once.
     f16native::begin();
     let gone = by_hash::stripped_gone(c);
+    let pairs_refused = by_hash::pairs_refused(c);
     let loops_open = by_hash::loops_open(c);
     let r = ir::with_gone(gone, || {
-        ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
-            }
-            r => r,
+        ir::with_lane_loop_skips(pairs_refused, || {
+            ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {
+                // A descriptor only measured: once more with eight-dword loads taken for 2D
+                // images ([`lower::with_measured_descriptors`]).
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                }
+                r => r,
+            })
         })
     });
     if f16native::f16_native() != f16native::F16Native::Off

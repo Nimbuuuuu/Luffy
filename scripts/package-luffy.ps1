@@ -67,7 +67,11 @@ try {
 
     if (-not $SkipRuntimes) {
         if (-not (Test-Path (Join-Path $dest 'D3D12\D3D12Core.dll')) -or -not (Test-Path (Join-Path $dest 'SDL3.dll'))) {
-            Invoke-Checked 'powershell.exe' @('-NoProfile', '-File', 'scripts\get-runtimes.ps1', '-Destination', $dest, '-Components', 'D3D12,SDL3', '-Confirm:$false')
+            Write-Host ">> get-runtimes.ps1 -Destination $dest -Components D3D12,SDL3" -ForegroundColor Cyan
+            & (Join-Path $PSScriptRoot 'get-runtimes.ps1') -Destination $dest -Components @('D3D12', 'SDL3') -Confirm:$false
+            if ($LASTEXITCODE -ne 0) {
+                throw "get-runtimes.ps1 failed ($LASTEXITCODE)"
+            }
         }
     }
 

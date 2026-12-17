@@ -50,16 +50,32 @@ use std::time::Instant;
 const MOST_QUEUED: usize = 64;
 
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+#[cfg(test)]
 fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// Whether an explicit value turns `LARP_SUBMIT_AHEAD` off (`0`, `off`, `false`).
+fn disabled_value(v: &str) -> bool {
+    let v = v.trim();
+    v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+}
+
+/// Whether a configured `LARP_SUBMIT_AHEAD` env value leaves submit-ahead enabled
+/// (default ON when unset unless explicitly disabled).
+fn enabled_value(v: Option<&str>) -> bool {
+    !v.is_some_and(disabled_value)
+}
+
+/// Whether `LARP_SUBMIT_AHEAD` is active (default ON when `crate::host::late()`
+/// is true; set `LARP_SUBMIT_AHEAD=0`/`off`/`false` to disable).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        let env = std::env::var("LARP_SUBMIT_AHEAD").ok();
+        if !enabled_value(env.as_deref()) {
+            tracing::info!("submit ahead (LARP_SUBMIT_AHEAD): explicitly disabled");
             return false;
         }
         if !crate::host::late() {
@@ -67,8 +83,8 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
-             ExecuteCommandLists returns once host lists are detached"
+            "submit ahead (LARP_SUBMIT_AHEAD): title queue calls run in order on larp-submit-ahead; \
+             ExecuteCommandLists returns once host lists are detached (LARP_SUBMIT_AHEAD=0 to disable)"
         );
         true
     })
@@ -312,7 +328,20 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, enabled_value, opted_value, push, wait_all};
+
+    #[test]
+    fn default_on_parsing_keeps_submit_ahead_enabled_unless_explicitly_off() {
+        assert!(enabled_value(None));
+        assert!(enabled_value(Some("1")));
+        assert!(enabled_value(Some("on")));
+        assert!(enabled_value(Some("")));
+        assert!(!enabled_value(Some("0")));
+        assert!(!enabled_value(Some("off")));
+        assert!(!enabled_value(Some("OFF")));
+        assert!(!enabled_value(Some("false")));
+        assert!(!enabled_value(Some(" 0 ")));
+    }
     use std::sync::{Arc, Mutex};
 
     #[test]

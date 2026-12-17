@@ -1128,6 +1128,62 @@ pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+fn lane_loop_skips() -> bool {
+    LANE_LOOP_SKIPS.get()
+}
+
+thread_local! {
+    static LANE_LOOP_SKIPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keeps `s_cbranch_execz` skips whose skipped region holds a cross-lane
+/// read inside a cycle when paired-lane lowering is refused.
+pub(crate) fn with_lane_loop_skips<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = LANE_LOOP_SKIPS.replace(on);
+    let r = f();
+    LANE_LOOP_SKIPS.set(before);
+    r
+}
+
+fn lane_loop(p: &Program, inside: &[bool]) -> bool {
+    let n = p.blocks.len();
+    let reads = (0..n).filter(|&x| inside[x]).any(|x| {
+        p.blocks[x]
+            .insts
+            .iter()
+            .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
+    });
+    if !reads {
+        return false;
+    }
+    let mut state = vec![0u8; n];
+    for start in (0..n).filter(|&x| inside[x]) {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        let mut stack = vec![(start, 0usize)];
+        while let Some(top) = stack.last_mut() {
+            let (x, k) = *top;
+            top.1 += 1;
+            let next = p.blocks[x].exit.successors().into_iter().filter(|&t| inside[t]).nth(k);
+            match next {
+                Some(t) if state[t] == 1 => return true,
+                Some(t) if state[t] == 0 => {
+                    state[t] = 1;
+                    stack.push((t, 0));
+                }
+                Some(_) => {}
+                None => {
+                    state[x] = 2;
+                    stack.pop();
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
 /// and every block that reaches one of its back edges without passing it).
 fn loops(blocks: &[Block]) -> Vec<(usize, Vec<bool>)> {
@@ -1677,6 +1733,9 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             return None;
         }
         if stalls(b, target, first, &inside) {
+            return None;
+        }
+        if lane_loop_skips() && lane_loop(p, &inside) {
             return None;
         }
         Some(inside)

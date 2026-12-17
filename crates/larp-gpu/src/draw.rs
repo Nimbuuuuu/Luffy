@@ -2019,8 +2019,13 @@ fn table_constants(
 #[cfg(feature = "diagnostics")]
 fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
     crate::pipeline::host_pipeline(pipeline as This)
-        .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
-        .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
+        .and_then(|p| {
+            p.stages
+                .iter()
+                .find(|s| std::ptr::eq(s.translated(), t))
+                .map(|s| s.shader.hash.to_string())
+        })
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 /// Cache-line-padded per-thread counter shards so concurrent `larp-list-*`
@@ -3277,7 +3282,7 @@ impl State {
         let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
+        let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
         if out {
@@ -3292,13 +3297,14 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    fn quad_pipeline(&mut self, p: &HostPipeline) -> Option<crate::pipeline::HostLease<'static>> {
+        self.quad_bits = 0;
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
         let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
-            return p;
+            return None;
         };
         #[cfg(feature = "diagnostics")]
         {
@@ -3313,12 +3319,12 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
                 self.quad_bits = pixels;
-                v
+                Some(v)
             }
             _ => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
-                p
+                None
             }
         }
     }
@@ -3874,7 +3880,7 @@ impl State {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
         }
-        self.prepare_with(list, p, indexed)
+        self.prepare_with(list, &p, indexed)
     }
 
     /// [`State::prepare_for`] when the caller has already resolved `p` and
@@ -3885,7 +3891,8 @@ impl State {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
         }
-        let p = self.quad_pipeline(p);
+        let quad = self.quad_pipeline(p);
+        let p = quad.as_deref().unwrap_or(p);
         if !self.bind(list, p, false) {
             return false;
         }
@@ -4079,6 +4086,13 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        let list_id = list.id();
+        if self.kept_list != list_id {
+            self.kept_list = list_id;
+            self.kept_ptrs.clear();
+            self.noted_pipelines.clear();
+            self.kept_unk.clear();
+        }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -4090,7 +4104,12 @@ impl State {
                 .filter(|&&h| h != 0)
                 .filter_map(|&h| crate::descriptor::heap(h as This).host())
             {
-                list.keep(&heap.heap);
+                let heap_ptr = heap.heap.as_raw() as usize;
+                if self.kept_ptrs.insert(heap_ptr)
+                    && let Ok(unk) = heap.heap.cast::<windows::core::IUnknown>()
+                {
+                    self.kept_unk.push(KeptUnk(heap_ptr, unk));
+                }
                 heaps[count] = Some(heap.heap.clone());
                 count += 1;
             }
@@ -4111,26 +4130,12 @@ impl State {
             }
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
-            let list_id = list.id();
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
             // Root signatures shared by consecutive PSOs are already held.
             self.keep_unk(list, root, p.root_unk.as_ref());
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            let list_id = list.id();
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
             // SAFETY: an open list and a live pipeline.
             let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
             if let Some(trace) = &p.bind_trace {
@@ -5099,13 +5104,13 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, &p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(&p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -5162,7 +5167,7 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -8109,7 +8114,7 @@ impl State {
                 return false;
             };
             #[cfg(feature = "diagnostics")]
-            note_based(exempt, parts.is_some().then_some(p));
+            note_based(exempt, parts.is_some().then_some(&p));
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
@@ -8142,9 +8147,9 @@ impl State {
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
         let ran = match exec_kind {
-            DRAW | INDEXED => self.prepare_with(list, p, exec_kind == INDEXED),
-            MESH => self.prepare_with(list, p, false),
-            DISPATCH => self.bind(list, p, true),
+            DRAW | INDEXED => self.prepare_with(list, &p, exec_kind == INDEXED),
+            MESH => self.prepare_with(list, &p, false),
+            DISPATCH => self.bind(list, &p, true),
             _ => false,
         };
         if !ran {
@@ -8152,7 +8157,7 @@ impl State {
             return false;
         }
         if exec_kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(&p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 the Kelvaroq contributors.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // d72397c79be4bd1a, compute: CS_CombineFacingCountWithNearPlaneContribution_neither_BoundsCheck, the underwater
 // mask's combine for the 16x16 tiles of the list it is given, with a test of each pixel against the facing
 // count texture's size (pass_water_underwater_mask_build_b_q 0x14291D3A0). One group a tile, one thread a
@@ -148,8 +151,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         {
             float fy = float(y);                // 0x134
             float fx = float(x);                // 0x138
-            float rh = 1.0f / float(h); // 0x12c, 0x140
-            float rw = 1.0f / float(w); // 0x130, 0x144
+            precise float rh = 1.0f / float(h); // 0x12c, 0x140
+            precise float rw = 1.0f / float(w); // 0x130, 0x144
             uint cm = table_entry(0xc0u);       // 0x124
             ByteAddressBuffer mv = cbv_view(cm);
             uint mb = cbv_base(cm);
@@ -157,8 +160,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             float4 r1 = asfloat(mv.Load4(min(mb + 16u, MAX_BYTE)));
             float4 r2 = asfloat(mv.Load4(min(mb + 32u, MAX_BYTE)));
             float4 r3 = asfloat(mv.Load4(min(mb + 48u, MAX_BYTE)));
-            float sy = fy * rh;         // 0x148
-            float sx = fx * rw;         // 0x14c
+            precise float sy = fy * rh;         // 0x148
+            precise float sx = fx * rw;         // 0x14c
             float v = mad(sy, -2.0f, 1.0f);     // 0x15c
             float u = mad(sx, 2.0f, -1.0f);     // 0x164
             float px = mad(r3.w, mad(r0.x, u, mad(r0.y, v, r0.z)), r3.x);               // 0x170-0x1a4

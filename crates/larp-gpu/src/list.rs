@@ -1627,13 +1627,14 @@ fn read_back(
 /// False if there is no list or host copy.
 pub(crate) fn copy_into_block(
     this: This,
-    resource: This,
+    source: &crate::copyback::source::Source,
     subresource: u32,
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pending: Option<crate::copyback::item::Pending>,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
+    let (Some(list), Some((resource, copy))) = (host_list(this), source.resolve()) else {
         return false;
     };
     let texture = &copy.texture;
@@ -1641,16 +1642,26 @@ pub(crate) fn copy_into_block(
     // on the console and may not transition the texture into a copy-source
     // layout first. For title-managed textures (`rest().is_none()`), bracket
     // with a layout transition to `COPY_SOURCE` (and back) when the texture's
-    // current layout does not allow copy reads, or emit a copy-before barrier
-    // otherwise so prior GPU writes (and DCC on AMD) are visible to
-    // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
-    // transitioned by `uses` via `own_use`.
-    let bracket = if copy.rest().is_none() {
-        list.layout_of_now(&copy, subresource)
-            .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
-            .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+    // current layout does not allow copy reads, or use COMMON `[ACCESS_COMMON; 2]`
+    // barriers (`readback_order`) / copy-before fallback so prior GPU writes are
+    // visible to `CopyTextureRegion`.
+    let (bracket, order) = if copy.rest().is_none() {
+        let layout = list.layout_of_now(&copy, subresource);
+        if source.aliased() && layout == Some(crate::barriers::LAYOUT_UNDEFINED) {
+            tracing::warn!(subresource, "readback item alias has no defined contents");
+            return false;
+        }
+        let bracket = layout
+            .filter(|&l| l != crate::barriers::LAYOUT_UNDEFINED && !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
+            .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE));
+        let order = if bracket.is_none() {
+            layout.and_then(crate::barriers::readback_order)
+        } else {
+            None
+        };
+        (bracket, order)
     } else {
-        None
+        (None, None)
     };
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -1661,6 +1672,8 @@ pub(crate) fn copy_into_block(
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::record_textures(&list.list, &[to_barrier]);
+    } else if let Some([before, _]) = order {
+        crate::barriers::record_global(list, before);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     }
@@ -1683,8 +1696,13 @@ pub(crate) fn copy_into_block(
     }
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
+    } else if let Some([_, after]) = order {
+        crate::barriers::record_global(list, after);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
+    if let Some(item) = pending {
+        list.defer_texture_backs(vec![crate::copyback::Back::Item(item)]);
     }
     list.keep(buffer);
     true

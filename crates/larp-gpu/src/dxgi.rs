@@ -224,13 +224,40 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// lists a 1080p mode).
 /// shortcut: not yet the host display's own size; make it so once a title
 /// is seen to render for the mode it is given.
+static TITLE_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sets the display mode reported to the title via DXGI output enumeration.
+pub fn set_title_output(width: u32, height: u32) {
+    if width >= 640 && height >= 360 {
+        let packed = (u64::from(width) << 32) | u64::from(height);
+        TITLE_OUTPUT.store(packed, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn env_resolution() -> Option<(u32, u32)> {
+    let raw = std::env::var("LARP_RESOLUTION").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let (w, h) = trimmed.split_once(['x', 'X', '×'])?;
+    let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
+}
+
 fn display_size() -> (u32, u32) {
-    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
+    static LOGGED: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let packed = TITLE_OUTPUT.load(std::sync::atomic::Ordering::Acquire);
+    let size = if packed != 0 {
+        ((packed >> 32) as u32, packed as u32)
+    } else {
+        env_resolution().unwrap_or((3840, 2160))
+    };
+    let _ = LOGGED.get_or_init(|| {
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
-    })
+    });
+    size
 }
 
 /// The console's mode list: one 4K mode at 60 Hz (the title looks

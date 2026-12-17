@@ -366,6 +366,32 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_CORES",
+    "LARP_BG_ECORES",
+    "LARP_DRIVER_BG_THREADS",
+    "LARP_DRIVER_CACHE_TRIM",
+    "LARP_UW_FOV",
+    "LARP_UW_HUD_SCALE",
+    "LARP_UW_BORDERLESS",
+    "LARP_UW_LOADING_ART",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_HDR_MAX_NITS",
+    "LARP_IN_WORLD_PIPELINE_WORKERS",
+    "LARP_DEFER_LISTS",
+    "LARP_THIN_THREADS",
+    "LARP_SUBMIT_AHEAD",
+    "LARP_RT_MINIMIZE",
+    "LARP_RT_POSITIONS_MB",
+    "LARP_F16_NATIVE",
+    "LARP_WIDE_TILES",
+    "LARP_AUDIO_ASYNC",
+    "LARP_AUDIO_PRIORITY",
+    "LARP_AUDIO_BUFFER_MS",
+    "LARP_DS_TOUCHPAD",
+    "LARP_DS_TRIGGER_RUMBLE",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_HIDE_PAD_CURSOR",
+    "LARP_HITCH_MS",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -405,7 +431,26 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             child.env_remove(key);
         }
     }
-    child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    let log_level = match config.launch.log_level.as_str() {
+        "debug" | "warn" => config.launch.log_level.as_str(),
+        _ => "info",
+    };
+    child.env("LARP_LOG", log_level).env("NO_COLOR", "1");
+    if let Some(workers) = config.launch.pipeline_workers {
+        child.env("LARP_PIPELINE_WORKERS", workers.to_string());
+    }
+    if config.launch.cpu_cores != DEFAULT {
+        child.env("LARP_CORES", &config.launch.cpu_cores);
+    }
+    if config.launch.bg_ecores != DEFAULT {
+        child.env("LARP_BG_ECORES", &config.launch.bg_ecores);
+    }
+    if config.launch.driver_bg_threads != DEFAULT {
+        child.env("LARP_DRIVER_BG_THREADS", &config.launch.driver_bg_threads);
+    }
+    if config.launch.driver_cache_trim != DEFAULT {
+        child.env("LARP_DRIVER_CACHE_TRIM", &config.launch.driver_cache_trim);
+    }
     if kind == Kind::Profile {
         return Ok(child);
     }
@@ -646,6 +691,87 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    if let Some(fov) = launch.uw_fov {
+        child.env("LARP_UW_FOV", format!("{fov:.2}"));
+    }
+    if let Some(hud) = launch.uw_hud_scale {
+        child.env("LARP_UW_HUD_SCALE", format!("{hud:.2}"));
+    }
+    if launch.uw_borderless != DEFAULT {
+        child.env("LARP_UW_BORDERLESS", &launch.uw_borderless);
+    }
+    if launch.uw_loading_art != DEFAULT {
+        child.env("LARP_UW_LOADING_ART", &launch.uw_loading_art);
+    }
+    if let Some(nits) = launch.hdr_paper_white {
+        child.env("LARP_HDR_PAPER_WHITE", nits.to_string());
+    }
+    if let Some(nits) = launch.hdr_max_nits {
+        child.env("LARP_HDR_MAX_NITS", nits.to_string());
+    }
+    if let Some(workers) = launch.in_world_pipeline_workers {
+        child.env("LARP_IN_WORLD_PIPELINE_WORKERS", workers.to_string());
+    }
+    if launch.defer_lists != DEFAULT {
+        child.env("LARP_DEFER_LISTS", &launch.defer_lists);
+    }
+    if let Some(threads) = launch.thin_threads {
+        child.env("LARP_THIN_THREADS", threads.to_string());
+    }
+    if launch.submit_ahead != DEFAULT {
+        child.env("LARP_SUBMIT_AHEAD", &launch.submit_ahead);
+    }
+    if launch.rt_fast_trace != DEFAULT {
+        child.env("LARP_RT_FAST_TRACE", &launch.rt_fast_trace);
+    }
+    if launch.rt_minimize != DEFAULT {
+        child.env("LARP_RT_MINIMIZE", &launch.rt_minimize);
+    }
+    if let Some(mb) = launch.rt_positions_mb {
+        child.env("LARP_RT_POSITIONS_MB", mb.to_string());
+    }
+    if launch.f16_native != DEFAULT {
+        child.env("LARP_F16_NATIVE", &launch.f16_native);
+    }
+    if launch.wide_tiles != DEFAULT {
+        child.env("LARP_WIDE_TILES", &launch.wide_tiles);
+    }
+    if launch.audio_async != DEFAULT {
+        child.env("LARP_AUDIO_ASYNC", &launch.audio_async);
+    }
+    if launch.audio_priority != DEFAULT {
+        child.env("LARP_AUDIO_PRIORITY", &launch.audio_priority);
+    }
+    if let Some(ms) = launch.audio_buffer_ms {
+        child.env("LARP_AUDIO_BUFFER_MS", ms.to_string());
+    }
+    if launch.ds_touchpad != DEFAULT {
+        child.env("LARP_DS_TOUCHPAD", &launch.ds_touchpad);
+    }
+    if launch.ds_trigger_rumble != DEFAULT {
+        child.env("LARP_DS_TRIGGER_RUMBLE", &launch.ds_trigger_rumble);
+    }
+    if let Some(db) = launch.haptics_gain_db {
+        child.env("LARP_HAPTICS_GAIN_DB", db.to_string());
+    }
+    if launch.mouse_raw_thread != DEFAULT {
+        child.env(RAW_MOUSE_THREAD, &launch.mouse_raw_thread);
+    }
+    if launch.hide_pad_cursor {
+        child.env("LARP_HIDE_PAD_CURSOR", "1");
+    }
+    if let Some(ms) = launch.hitch_threshold_ms {
+        child.env("LARP_HITCH_MS", ms.to_string());
+    }
+    if launch.inspector_hud {
+        let insp_dir = paths.data_dir.join("inspector");
+        child
+            .env("LARP_INSPECTOR", "1")
+            .env("LARP_INSPECTOR_DIR", insp_dir);
+    }
+    if launch.inspector_anomalies {
+        child.env("LARP_INSPECTOR_ANOMALIES", "1");
     }
 
     child
@@ -1131,12 +1257,14 @@ impl Runner {
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
-        if apply_truekeys_compat(
-            &mut first,
-            kind,
-            &config.paths.game_dir,
-            std::env::var_os(RAW_MOUSE_THREAD).as_deref(),
-        ) {
+        if config.launch.mouse_raw_thread == DEFAULT
+            && apply_truekeys_compat(
+                &mut first,
+                kind,
+                &config.paths.game_dir,
+                std::env::var_os(RAW_MOUSE_THREAD).as_deref(),
+            )
+        {
             output.note(
                 "TrueKeys files detected. Selected game-window mouse input for this launch (LARP_MOUSE_RAW_THREAD=0).",
             );
@@ -2200,7 +2328,16 @@ mod tests {
     }
 
     /// These overrides pass through unless the user explicitly selects a mode.
-    const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+    const OPTIONAL_OVERRIDES: &[&str] = &[
+        "LARP_D3D12_DRED",
+        "LARP_DUALSENSE",
+        "LARP_DS_SDL",
+        "LARP_PIPELINE_WORKERS",
+        "LARP_RT_FAST_TRACE",
+        "LARP_INSPECTOR",
+        "LARP_INSPECTOR_DIR",
+        "LARP_INSPECTOR_ANOMALIES",
+    ];
 
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
     /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
@@ -2427,5 +2564,68 @@ mod tests {
         // U+201A and U+201B, and reads a doubled one as that character.
         assert_eq!(ps_single_quote("C:\\O\u{2019}Brien"), "'C:\\O\u{2019}\u{2019}Brien'");
         assert_eq!(ps_single_quote("\u{2018}a\u{201A}b\u{201B}"), "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'");
+    }
+
+    #[test]
+    fn custom_engine_tuning_emits_env_vars_only_when_non_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("Luffy.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // At defaults, none of the optional override env vars are forced onto Play.
+        let baseline = prepare_command(&config, &root, Kind::Play).unwrap();
+        for key in [
+            "LARP_PIPELINE_WORKERS",
+            "LARP_UW_FOV",
+            "LARP_RT_FAST_TRACE",
+            "LARP_AUDIO_BUFFER_MS",
+            "LARP_INSPECTOR",
+        ] {
+            assert!(!baseline.get_envs().any(|(k, _)| k == key), "{key} should stay unset by default");
+        }
+
+        // Custom values propagate both to Play and (for worker/log controls) Prepare Shaders.
+        config.launch.pipeline_workers = Some(10);
+        config.launch.uw_fov = Some(1.12);
+        config.launch.uw_borderless = "stretch".into();
+        config.launch.rt_fast_trace = "all".into();
+        config.launch.rt_minimize = "on".into();
+        config.launch.audio_buffer_ms = Some(110);
+        config.launch.ds_touchpad = "split".into();
+        config.launch.inspector_hud = true;
+        config.launch.log_level = "debug".into();
+
+        let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        assert!(shaders.get_envs().any(|(k, v)| k == "LARP_PIPELINE_WORKERS" && v == Some(std::ffi::OsStr::new("10"))));
+        assert!(shaders.get_envs().any(|(k, v)| k == "LARP_LOG" && v == Some(std::ffi::OsStr::new("debug"))));
+
+        let play = prepare_command(&config, &root, Kind::Play).unwrap();
+        for (k, expected) in [
+            ("LARP_UW_FOV", "1.12"),
+            ("LARP_UW_BORDERLESS", "stretch"),
+            ("LARP_RT_FAST_TRACE", "all"),
+            ("LARP_RT_MINIMIZE", "on"),
+            ("LARP_AUDIO_BUFFER_MS", "110"),
+            ("LARP_DS_TOUCHPAD", "split"),
+            ("LARP_INSPECTOR", "1"),
+        ] {
+            assert!(
+                play.get_envs().any(|(ek, ev)| ek == k && ev == Some(std::ffi::OsStr::new(expected))),
+                "missing or mismatched {k}={expected}"
+            );
+        }
     }
 }

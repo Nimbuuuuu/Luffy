@@ -1382,6 +1382,31 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     same_shape(&resource(other).desc, &r.desc).then_some(other)
 }
 
+/// The host copy of a card-written alias-pool writer `source` when `reader`
+/// is an uncompressed single-plane view with matching shape.
+pub(crate) fn readback_writer(source: This, reader: This) -> Option<std::sync::Arc<HostTexture>> {
+    let all = textures();
+    if !all.contains(&(source as usize)) {
+        return None;
+    }
+    let written = &resource(source).desc;
+    let read = &resource(reader).desc;
+    if fills(written) || !one_texture(read) || !same_shape(written, read) {
+        return None;
+    }
+    host_copy_made(source)
+}
+
+/// The console virtual address backing `this` when placed directly at an address
+/// (not a placed view).
+pub(crate) fn address_of(this: This) -> usize {
+    let r = resource(this);
+    match r.backing {
+        Backing::Address(at) if !r.host.placed.load(std::sync::atomic::Ordering::Relaxed) => at as usize,
+        _ => 0,
+    }
+}
+
 /// Whether `d` describes a texture of a counted level chain and layers
 /// and one sample (a level count of 0 asks for a full chain: not counted
 /// here).

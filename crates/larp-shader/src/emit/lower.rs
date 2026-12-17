@@ -27,6 +27,9 @@ pub(super) mod intersect;
 /// Host ray queries in place of structure walks (`emit::sites`), a child module likewise.
 #[path = "rayquery.rs"]
 mod rayquery;
+/// Ray-ID screened image reads (`by_hash::ray_id_reads`).
+#[path = "ray_id_reads.rs"]
+pub(super) mod ray_id_reads;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
@@ -12160,7 +12163,7 @@ impl<'a> Lower<'a> {
                 let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
-                    if !self.all_lanes(self.cur_ir) {
+                    if !self.all_lanes(self.cur_ir) && !super::by_hash::current_lowering().exact_first_lane {
                         // shortcut: this takes the host wave's own first lane, exact when
                         // the value is the same in every lane of the console wave (the
                         // ray-tracing builder's scans read a sum of scalars this way, inside
@@ -13345,6 +13348,25 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
+                // On Wave32 lowering when the host runs 32-lane waves natively without
+                // lane pairing, `v_mbcnt(..., -1, src1)` queries the thread's lane within
+                // its 32-lane wave (`lane & 31`, adapted from Kelvaroq `wave32_lane`).
+                static WAVE32_LANE_NUMBER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let wave32_lane_on = *WAVE32_LANE_NUMBER.get_or_init(|| {
+                    std::env::var_os("LARP_WAVE32_LANE_NUMBER")
+                        .is_none_or(|v| v.to_str().map(str::trim) != Some("0"))
+                });
+                let lane = if self.wave() == 32
+                    && self.s.mesh.is_none()
+                    && !host_uses_wave32()
+                    && self.s.m.int_value(a).is_some_and(|m| m as u32 == u32::MAX)
+                    && wave32_lane_on
+                {
+                    let k31 = k(self, 31);
+                    self.s.m.bin(c, Bin::And, lane, k31)
+                } else {
+                    lane
+                };
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -14141,7 +14163,7 @@ impl<'a> Lower<'a> {
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
-        let rs = if sample {
+        let (rs, written) = if sample {
             let ss = self
                 .descriptors
                 .get(&(site, true))
@@ -14554,9 +14576,9 @@ impl<'a> Lower<'a> {
                         args[1] = sh;
                         rs.push(self.s.op(c, op_name, Attr::ReadOnly, self.s.t.res_ret, opcode, &args));
                     }
-                    rs
+                    (rs, None)
                 }
-                None => Vec::new(),
+                None => (Vec::new(), None),
             }
         } else {
             let mut cs = vec![iu; 3];
@@ -14572,10 +14594,11 @@ impl<'a> Lower<'a> {
             } else {
                 self.s.m.i32(0)
             };
+            let written = self.ray_written(inst, kind, uav, &cs[..coords])?;
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
-            if int_load {
+            let rs = if int_load {
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
@@ -14588,7 +14611,8 @@ impl<'a> Lower<'a> {
                     66,
                     &args,
                 )]
-            }
+            };
+            (rs, written)
         };
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
@@ -14639,6 +14663,13 @@ impl<'a> Lower<'a> {
                     }
                     _ => p[0],
                 })
+                .collect();
+        }
+        if let Some(ray) = written {
+            let zero = self.s.m.i32(0);
+            xs = xs
+                .into_iter()
+                .map(|x| self.s.m.select(c, ray, x, zero))
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {

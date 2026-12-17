@@ -1218,6 +1218,8 @@ pub fn read_image_data_url(path: &Path) -> Result<String> {
         "jpg" | "jpeg" => "image/jpeg",
         "bmp" => "image/bmp",
         "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
         _ => "image/png",
     };
     Ok(format!("data:{mime};base64,{}", encode_base64(&bytes)))

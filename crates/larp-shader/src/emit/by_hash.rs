@@ -34,7 +34,49 @@
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
-/// A stretch of one program's code replaced by other code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum TileRole {
+    Writer,
+    Reader,
+}
+
+#[allow(dead_code)]
+pub(crate) struct WideTile {
+    pub role: TileRole,
+    pub code: Code,
+}
+
+const SHADOW_TILED: &[u64] = include!("by_hash/shadow_tiled.rs");
+pub(crate) const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
+
+pub(super) struct RayIdReads {
+    pub id_read: usize,
+    pub miss: u32,
+    pub reads: &'static [usize],
+}
+
+const RAY_ID_READS: &[(u64, RayIdReads)] = include!("by_hash/ray_id_reads.rs");
+
+pub(super) fn pairs_refused(c: &Container) -> bool {
+    pairs_refused_of(hash(c))
+}
+
+fn pairs_refused_of(h: u64) -> bool {
+    SHADOW_TILED.contains(&h) && !super::shadow_tiled_pairs()
+}
+
+pub(super) fn ray_id_reads_of(h: u64) -> Option<&'static RayIdReads> {
+    if !super::lower::ray_id_reads::on() {
+        return None;
+    }
+    RAY_ID_READS.iter().find(|e| e.0 == h).map(|e| &e.1)
+}
+
+pub(super) fn ray_id_reads() -> Option<&'static RayIdReads> {
+    ray_id_reads_of(current_hash())
+}
+
 pub(crate) struct Code {
     /// The key: the length in bytes and the FNV-1a (64-bit) of the program's GFX10 code as
     /// stored, which is what is replaced. (Containers that differ only around the code share a
@@ -62,7 +104,16 @@ const S_NOP: u32 = 0xBF80_0000;
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    code_rules_for(code.len(), code_key(code))
+    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_for(len, fnv).chain(wide_tiles_for(len, fnv))
+}
+
+pub(crate) fn wide_tiles_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let on = crate::wide_tiles::enabled();
+    WIDE_TILES
+        .iter()
+        .map(|t| &t.code)
+        .filter(move |r| on && r.len == len && r.fnv == fnv)
 }
 
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
@@ -352,6 +403,40 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Screen-space reflection and alpha ray prepasses whose Wave64 lane pairings
+/// require two console lanes per host Wave32 thread (`Rule::LanePairs`, adapted
+/// from Kelvaroq `by_hash/ssr_prepass.rs`). Without this on NVIDIA Wave32,
+/// glossy reflections on car paint exhibit diagonal/checkerboard stippling.
+const SSR_PREPASS: &[u64] = &[
+    0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR
+    0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha
+];
+
+fn ssr_prepass_meetings() -> bool {
+    static MEETINGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MEETINGS.get_or_init(|| {
+        std::env::var("LARP_SSR_PREPASS_FORM")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("meetings"))
+    })
+}
+
+fn ssr_prepass_of(h: u64) -> bool {
+    !ssr_prepass_meetings() && SSR_PREPASS.contains(&h)
+}
+
+/// Programs whose `v_readfirstlane_b32` where not every lane executes must run
+/// exact cross-half exchange rather than reading host wave 0's local first lane
+/// (adapted from Kelvaroq `by_hash/exact_first_lane.rs`).
+const EXACT_FIRST_LANE: &[u64] = &[
+    0x8955_e67c_20fc_d59a,
+    0x73ac_6748_2f6b_6a5d,
+    0x1a61_a99e_8379_f7d6,
+    0xb05f_c3d9_cc6f_248e,
+    0xd697_ebf7_e762_100b,
+    0xbdf4_38d5_731d_36cc,
+];
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -373,6 +458,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`EXACT_FIRST_LANE`].
+    pub exact_first_lane: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -393,6 +480,7 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        exact_first_lane: EXACT_FIRST_LANE.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // On for AMD hosts, off for others (LARP_CLASSIFIER_UINT=1 / =0 decides): with it
         // on the tiled shadows broke on the RTX 5060 (the scene lost most of its shadows),
@@ -428,6 +516,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            exact_first_lane: false,
             uint_buffer: None,
         }) };
 }
@@ -492,7 +581,7 @@ pub(super) fn stripped_gone(c: &Container) -> bool {
 }
 
 fn stripped_gone_of(h: u64) -> bool {
-    STRIPPED_GONE.contains(&h)
+    STRIPPED_GONE.contains(&h) || pairs_refused_of(h)
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
@@ -507,6 +596,12 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    if SHADOW_TILED.contains(&h) {
+        return super::shadow_tiled_pairs().then_some(Rule::LanePairs);
+    }
+    if ssr_prepass_of(h) {
+        return Some(Rule::LanePairs);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -562,7 +657,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, exact_first_lane, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -587,6 +682,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if bounded_scalar_reads {
             f.u64(9);
         }
+        if exact_first_lane {
+            f.u64(11);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -595,6 +693,22 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     if stripped_gone_of(h) {
         f.u64(6);
+        any = true;
+    }
+    if pairs_refused_of(h) {
+        f.u64(12);
+        any = true;
+    }
+    if let Some(RayIdReads {
+        id_read,
+        miss,
+        reads,
+    }) = ray_id_reads_of(h)
+    {
+        f.u64(13);
+        f.usize(*id_read);
+        f.u32(*miss);
+        f.list(reads, |f, &at| f.usize(at));
         any = true;
     }
     // (tag 7)
@@ -607,6 +721,17 @@ fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
     for rule in code_rules_for(len, fnv) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
+        f.usize(*len);
+        f.u64(*fnv);
+        f.usize(*from);
+        f.usize(*to);
+        f.list(words, |f, &w| f.u32(w));
+        f.bool(*every_host);
+        any = true;
+    }
+    for rule in wide_tiles_for(len, fnv) {
+        let Code { len, fnv, from, to, words, every_host } = rule;
+        f.u64(14);
         f.usize(*len);
         f.u64(*fnv);
         f.usize(*from);
@@ -720,9 +845,10 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+            ("SSR_PREPASS", SSR_PREPASS.to_vec()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
@@ -733,6 +859,7 @@ mod loops_open_tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("EXACT_FIRST_LANE", EXACT_FIRST_LANE.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
         ];
@@ -756,6 +883,17 @@ mod loops_open_tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    #[test]
+    fn ssr_prepass_and_exact_first_lane_rules_match_kelvaroq() {
+        for h in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b] {
+            assert_eq!(rule_of(h), Some(Rule::LanePairs), "{h:016x}");
+        }
+        assert_eq!(EXACT_FIRST_LANE.len(), 6);
+        for &h in EXACT_FIRST_LANE {
+            assert!(lowering_of(h).exact_first_lane, "{h:016x}");
+        }
     }
 }
 

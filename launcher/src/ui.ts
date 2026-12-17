@@ -11,7 +11,7 @@ export function esc(value: unknown): string {
   })[ch]!)
 }
 
-type SwitchKind = 'option' | 'kb-bool' | 'title-switch' | 'autoscroll' | 'mod'
+type SwitchKind = 'option' | 'kb-bool' | 'title-switch' | 'autoscroll' | 'mod' | 'theme'
 
 export function renderSwitch(kind: SwitchKind, key: string, label: string, checked: boolean, disabled = false): string {
   const id = kind === 'title-switch' ? 'setting' : kind
@@ -22,7 +22,7 @@ export function renderSwitch(kind: SwitchKind, key: string, label: string, check
   </span>`
 }
 
-type ChoiceKind = 'setting' | 'option' | 'kb-prompts' | 'kb-autocenter' | 'kb-sprint' | 'ui-scale' | 'log-filter'
+type ChoiceKind = 'setting' | 'option' | 'theme' | 'kb-prompts' | 'kb-autocenter' | 'kb-sprint' | 'ui-scale' | 'log-filter'
 
 export function renderChoices(
   kind: ChoiceKind,
@@ -37,7 +37,7 @@ export function renderChoices(
   const entry = selected >= 0 && !options[selected].disabled ? selected : options.findIndex(opt => !opt.disabled)
   const buttons = options.map((opt, index) => {
     const value = esc(opt.value)
-    const binding = kind === 'setting' || kind === 'option'
+    const binding = kind === 'setting' || kind === 'option' || kind === 'theme'
       ? `data-seg-kind="${kind}" data-seg-key="${esc(key)}" data-seg-value="${value}"`
       : `data-${kind}="${value}"`
     const title = opt.title ? ` title="${esc(t(opt.title))}"` : ''

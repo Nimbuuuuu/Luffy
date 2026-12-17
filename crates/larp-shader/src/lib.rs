@@ -17,6 +17,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -72,6 +73,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/postfx.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/rayquery.rs"),
+        include_str!("emit/ray_id_reads.rs"),
+        include_str!("wide_tiles.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
@@ -115,4 +118,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PLAIN_INTS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SSR_PREPASS_FORM",
+    "LARP_WAVE32_LANE_NUMBER",
+    "LARP_SHADOW_TILED_FORM",
+    "LARP_RAY_ID_READS",
 ];

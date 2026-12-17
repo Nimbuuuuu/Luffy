@@ -305,6 +305,40 @@ fn card_most() -> u64 {
     card_most_for(crate::cardmem::figures(), card_copies_override())
 }
 
+/// Combined ceiling over `CARD_BYTES[0] + MAPPED[0]` (`Pool::Copies` shadow & mapped
+/// windows) on tight `< 10 GiB` cards unless user explicitly overrides either split cap.
+/// Keeps combined `Pool::Copies` at ~512 MiB instead of `507 + 444 + bufobj = 1+ GiB`.
+fn combined_copies_cap_for(
+    figures: Option<crate::cardmem::Figures>,
+    card_override: Option<u64>,
+    mapped_override: Option<u64>,
+) -> Option<u64> {
+    if card_override.is_some() || mapped_override.is_some() {
+        return None;
+    }
+    let f = figures?;
+    if f.budget == 0 || f.budget >= (10 << 30) {
+        return None;
+    }
+    Some(card_most_for(Some(f), None).max(window_mapped_most_for(Some(f), None)))
+}
+
+fn combined_copies_cap() -> Option<u64> {
+    combined_copies_cap_for(crate::cardmem::figures(), card_copies_override(), window_mapped_override())
+}
+
+#[inline]
+pub(crate) fn within_combined_copies_cap(size: u64) -> bool {
+    let Some(cap) = combined_copies_cap() else {
+        return true;
+    };
+    crate::hostmem::pool_card_bytes(crate::hostmem::Pool::Copies)
+        .max(CARD_BYTES[0].load(Ordering::Relaxed))
+        .saturating_add(MAPPED[0].load(Ordering::Relaxed))
+        .saturating_add(size)
+        <= cap
+}
+
 /// Cold carded buffer copies demoted back to system memory under VRAM pressure:
 /// count and VRAM bytes scheduled for retirement, plus mapped windows retired early.
 static CARD_DEMOTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -369,11 +403,16 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
+    if !crate::cardmem::may_place(size) || !within_combined_copies_cap(size) {
         *spilled = true;
         return None;
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        *spilled = true;
+        return None;
+    }
+    if !within_combined_copies_cap(0) {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         *spilled = true;
         return None;
@@ -489,11 +528,17 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
+    let room = crate::cardmem::may_place(size) && within_combined_copies_cap(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
+        return None;
+    }
+    if !within_combined_copies_cap(0) {
+        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
         return None;
@@ -2150,8 +2195,20 @@ pub(crate) fn demote_cold_cards(frame: u64) -> u64 {
         return 0;
     };
     let card_cap = card_most_for(Some(figures), card_copies_override());
-    let card_bytes = CARD_BYTES[0].load(Ordering::Relaxed);
-    let Some((reclaim_budget, cold_ms, cold_frames)) = demote_plan(figures, card_bytes, card_cap) else {
+    let card_bytes = crate::hostmem::pool_card_bytes(crate::hostmem::Pool::Copies)
+        .max(CARD_BYTES[0].load(Ordering::Relaxed));
+    let (eff_bytes, eff_cap) = match combined_copies_cap() {
+        Some(combined) => {
+            let total = card_bytes.saturating_add(MAPPED[0].load(Ordering::Relaxed));
+            if total > combined && card_bytes <= card_cap {
+                (total, combined)
+            } else {
+                (card_bytes, card_cap)
+            }
+        }
+        None => (card_bytes, card_cap),
+    };
+    let Some((reclaim_budget, cold_ms, cold_frames)) = demote_plan(figures, eff_bytes, eff_cap) else {
         return 0;
     };
     if reclaim_budget == 0 {
@@ -2859,7 +2916,10 @@ impl Shadow {
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, written in place at closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
-        let direct = if crate::bufobj::direct_wanted() {
+        let direct = if crate::bufobj::direct_wanted()
+            && crate::cardmem::may_place(size)
+            && within_combined_copies_cap(size)
+        {
             host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
         } else {
             None
@@ -2868,7 +2928,16 @@ impl Shadow {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
             None => match crate::ownedslab::shadow_buffer(size, false) {
                 Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+                None => {
+                    let h = host()?;
+                    let fits_card = crate::cardmem::may_place(size) && within_combined_copies_cap(size);
+                    let buf = if fits_card {
+                        h.uav_buffer(crate::hostmem::Pool::Copies, size)?
+                    } else {
+                        h.shared_buffer(crate::hostmem::Pool::Copies, size)?.0
+                    };
+                    (buf, None, None)
+                }
             },
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
@@ -7177,5 +7246,10 @@ mod wide_chunk_tests {
         assert_eq!(mapped_window_idle_for(Some(over_target), 400 << 20, 444 << 20, 10_000), (500, 2));
         assert_eq!(mapped_window_idle_for(Some(rtx5060), 300 << 20, 444 << 20, 10_000), (2_000, 4));
         assert_eq!(mapped_window_idle_for(Some(rtx4090), 500 << 20, WINDOW_MAPPED_MOST, 10_000), (10_000, 4));
+
+        // Combined Pool::Copies cap shares one ceiling on tight 8 GB adapters unless overridden.
+        assert_eq!(crate::shadow::combined_copies_cap_for(Some(rtx5060), None, None), Some((7103 << 20) / 14));
+        assert_eq!(crate::shadow::combined_copies_cap_for(Some(rtx5060), Some(768 << 20), None), None);
+        assert_eq!(crate::shadow::combined_copies_cap_for(Some(rtx4090), None, None), None);
     }
 }

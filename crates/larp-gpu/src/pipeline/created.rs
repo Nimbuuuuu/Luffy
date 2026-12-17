@@ -211,7 +211,7 @@ pub(crate) fn note_drawn(key: &str) {
 
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    NOTED
+    let noted = NOTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -220,7 +220,8 @@ pub(crate) fn waiting() -> bool {
                 || !n.fresh_shaders.is_empty()
                 || !n.fresh_quads.is_empty()
                 || !n.fresh_drawn.is_empty()
-        })
+        });
+    noted || super::make::recent::has_pending()
 }
 
 /// The files as the saves of this run know them: the keys of the list's
@@ -372,6 +373,7 @@ fn read_keys(path: &Path) -> HashSet<String> {
 /// or nothing put aside. What a failed write leaves unwritten is put aside
 /// again.
 pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
+    super::make::recent::save();
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
