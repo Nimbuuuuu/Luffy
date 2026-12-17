@@ -131,7 +131,7 @@ impl Default for LaunchOptions {
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 8,
-            lazy_pipelines: false,
+            lazy_pipelines: true,
             prepare_mode: "full".into(),
             perf_overlay: false,
             hide_pipeline_banner: false,
@@ -203,6 +203,8 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(rename = "configVersion", default)]
+    pub config_version: u32,
     pub paths: Paths,
     pub launch: LaunchOptions,
     pub theme: Theme,
@@ -210,9 +212,12 @@ pub struct Config {
     pub language: String,
 }
 
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
 impl Default for Config {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             paths: Paths::default(),
             launch: LaunchOptions::default(),
             theme: Theme::default(),
@@ -298,6 +303,15 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                // Migrate legacy pre-progressive configs (configVersion == 0) once so existing installs
+                // do not block 50+ minutes compiling 100k unused manifest permutations on startup.
+                if config.config_version < CURRENT_CONFIG_VERSION {
+                    if config.config_version == 0 && !config.launch.lazy_pipelines {
+                        config.launch.lazy_pipelines = true;
+                    }
+                    config.config_version = CURRENT_CONFIG_VERSION;
+                    dirty = true;
+                }
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
@@ -748,5 +762,30 @@ mod tests {
             None,
             "an unset directory never resolves against the working directory"
         );
+    }
+
+    #[test]
+    fn migrates_v0_lazy_pipelines_false_to_true_and_keeps_v1_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r#"{"launch": {"lazyPipelines": false}}"#,
+        )
+        .unwrap();
+        let migrated = Config::load(dir.path()).unwrap();
+        assert_eq!(migrated.config_version, CURRENT_CONFIG_VERSION);
+        assert!(migrated.launch.lazy_pipelines);
+
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            format!(
+                r#"{{"configVersion": {}, "launch": {{"lazyPipelines": false}}}}"#,
+                CURRENT_CONFIG_VERSION
+            ),
+        )
+        .unwrap();
+        let explicit = Config::load(dir.path()).unwrap();
+        assert_eq!(explicit.config_version, CURRENT_CONFIG_VERSION);
+        assert!(!explicit.launch.lazy_pipelines);
     }
 }

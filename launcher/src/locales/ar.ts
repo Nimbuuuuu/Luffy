@@ -485,7 +485,7 @@ export default {
   "Live game stats": "إحصاءات اللعبة المباشرة",
   "Live reload is off.": "إعادة التحميل التلقائية معطّلة.",
   "Loading bindings.ini…": "جارٍ تحميل bindings.ini…",
-  "Loads faster but new areas may stutter the first time.": "يسرّع التحميل، لكن قد تتقطع الحركة عند دخول مناطق جديدة لأول مرة.",
+  "Recommended. Loads drawn pipelines first, queues the rest in background, and evicts idle PSOs.": "موصى به. يحمّل مسارات الرسم المستخدمة أولاً، ويضع الباقي في الخلفية، ويفرّغ المسارات الخاملة.",
   "Local shadow quality": "جودة الظلال المحلية",
   "Locate Luffy.exe": "تحديد موقع Luffy.exe",
   "Long shadows": "الظلال الطويلة",

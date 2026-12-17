@@ -38,6 +38,9 @@ use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
 mod prebind;
+mod residency;
+
+pub(crate) use residency::HostLease;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
@@ -284,6 +287,7 @@ pub(crate) struct Pending {
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
     preload_tier: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    residency: residency::Track,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -337,6 +341,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(tier),
             made: OnceLock::new(),
+            residency: residency::Track::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -354,6 +359,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(TIER_NONE),
             made: OnceLock::new(),
+            residency: residency::Track::new(),
             key: key.to_owned(),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -373,6 +379,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(TIER_NONE),
             made: OnceLock::new(),
+            residency: residency::Track::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -414,7 +421,7 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self, prebind_on_worker: bool) {
-        if self.made.get().is_some() {
+        if self.finished() {
             return;
         }
         let host = || match &self.base {
@@ -519,9 +526,14 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            if made.is_some() && self.evictable() && !self.residency.is_common() {
+                self.residency
+                    .store(made.expect("checked made.is_some()"), crate::host::now_ms());
+            } else {
+                let _ = self.made.set(made);
+            }
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
-            // that increments `DONE_WAITERS` before re-checking `self.made.get()`
+            // that increments `DONE_WAITERS` before re-checking `self.finished()`
             // can never miss a wakeup.
             std::sync::atomic::fence(Ordering::SeqCst);
         } else {
@@ -606,6 +618,34 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
+    #[inline]
+    fn evictable(&self) -> bool {
+        !self.lasting() && !self.shaders.is_empty() && residency::evict_idle_ms() > 0
+    }
+
+    #[inline]
+    fn finished(&self) -> bool {
+        self.made.get().is_some() || self.residency.is_resident()
+    }
+
+    #[inline]
+    fn lease(&self, frame: u64) -> Option<HostLease<'_>> {
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(HostLease::Permanent);
+        }
+        self.residency
+            .acquire(frame, crate::host::now_ms())
+            .map(HostLease::Pinned)
+    }
+
+    #[inline]
+    fn peek_lease(&self) -> Option<HostLease<'_>> {
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(HostLease::Permanent);
+        }
+        self.residency.peek().map(HostLease::Pinned)
     }
 
     /// Graphics state of this pipeline, following `base` for quad-mask
@@ -727,6 +767,9 @@ pub(crate) fn note_dropped(p: &Pending) {
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
+    if p.residency.is_resident() {
+        return None;
+    }
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
@@ -795,29 +838,31 @@ pub(crate) fn waiting() -> u64 {
 
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
-pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    p.made.get().and_then(Option::as_ref)
+pub(crate) fn peek(p: &Arc<Pending>) -> Option<HostLease<'_>> {
+    p.peek_lease()
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if let Some(made) = p.made.get() {
-        if p.asked.load(Ordering::Relaxed) == u64::MAX {
-            let frame = crate::frame::current();
-            if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                if !p.computes() {
-                    super::created::note_drawn(&p.key);
-                }
-                if let Some(base) = &p.base {
-                    // The next start makes the variant with its pipeline ([`listed`]).
-                    super::created::note_quad(&base.key);
-                }
+pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostLease<'_>> {
+    let frame = crate::frame::current();
+    if let Some(lease) = p.lease(frame) {
+        if p.asked.load(Ordering::Relaxed) == u64::MAX
+            && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            if !p.computes() {
+                super::created::note_drawn(&p.key);
+            }
+            if let Some(base) = &p.base {
+                // The next start makes the variant with its pipeline ([`listed`]).
+                super::created::note_quad(&base.key);
             }
         }
-        return made.as_ref();
+        return Some(lease);
     }
-    let frame = crate::frame::current();
+    if p.made.get().is_some() {
+        return None;
+    }
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
@@ -842,11 +887,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     } else {
         wait(p, frame);
-        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+        if !p.finished() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
             wait_lasting(p, frame);
         }
     }
-    p.made.get()?.as_ref()
+    p.lease(frame)
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -993,13 +1038,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
-    } else if p.made.get().is_none() {
+    } else if !p.finished() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let _waiter = DoneWaiter::enter();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while !p.finished() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -1313,7 +1358,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
             *banked = (*banked + (left - waited)).min(LASTING_BANK);
         }
     }
-    let kept = p.made.get().is_some();
+    let kept = p.finished();
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         tracing::debug!(
@@ -1334,14 +1379,14 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
-    if p.made.get().is_some() {
+    if p.finished() {
         return;
     }
     let started = Instant::now();
     let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while !p.finished() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -1391,25 +1436,21 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
+fn parse_lazy_mode(mode: Option<&str>, wait_all: bool) -> bool {
+    match mode.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        // Progressive frame-driven loading is the default so a cold start does
+        // not synchronously queue/compile 100k+ unused manifest permutations.
+        None | Some("auto") | Some(_) => !wait_all,
+    }
+}
+
 fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let mode = std::env::var_os("LARP_LAZY_PIPELINES");
-        let mode = mode
-            .as_ref()
-            .map(|value| value.to_string_lossy().trim().to_ascii_lowercase());
-        match mode.as_deref() {
-            Some("1" | "on" | "true" | "yes") => true,
-            None | Some("auto") => {
-                let limited_cpu = std::thread::available_parallelism().is_ok_and(|n| n.get() <= 8);
-                let limited_ram = total_ram_gib().is_some_and(|gib| gib <= 16);
-                (limited_cpu || limited_ram)
-                    && !crate::host::on_wine()
-                    && !wait_all_graphics()
-                    && !prior_draws().is_empty()
-            }
-            _ => false,
-        }
+        let mode = std::env::var("LARP_LAZY_PIPELINES").ok();
+        parse_lazy_mode(mode.as_deref(), wait_all_graphics())
     })
 }
 
@@ -1577,13 +1618,16 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 static REQUIRED_WAITING: AtomicU64 = AtomicU64::new(0);
 
+fn parse_selective_render_wait(env: Option<&str>, lazy: bool, wait_all: bool) -> bool {
+    lazy && !wait_all
+        && !env.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 fn selective_render_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_EXPERIMENTAL_EARLY_WORLD").is_some_and(|v| v == "1")
-            && lazy_pipelines()
-            && !wait_all_graphics()
-            && !prior_draws().is_empty()
+        let env = std::env::var("LARP_EXPERIMENTAL_EARLY_WORLD").ok();
+        parse_selective_render_wait(env.as_deref(), lazy_pipelines(), wait_all_graphics())
     })
 }
 
@@ -1659,8 +1703,25 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown = None;
         let mut last_status = Instant::now();
+        let mut last_sweep = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let idle_ms = residency::evict_idle_ms();
+            if idle_ms > 0
+                && !HOLD.load(Ordering::Relaxed)
+                && last_sweep.elapsed() >= Duration::from_secs(10)
+            {
+                last_sweep = Instant::now();
+                let evicted = sweep_idle_pipelines(idle_ms);
+                if evicted > 0 {
+                    tracing::debug!(
+                        evicted,
+                        total_evicted = residency::evicted(),
+                        resident = residency::resident_evictable(),
+                        "pipelines: evicted idle non-common graphics PSOs from memory"
+                    );
+                }
+            }
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1715,6 +1776,32 @@ fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         end_startup();
     }
+}
+
+fn sweep_idle_pipelines(idle_ms: u64) -> u64 {
+    let entries: Vec<Arc<Pending>> = {
+        let Ok(guard) = SHARED.try_lock() else {
+            return 0;
+        };
+        let Some(map) = guard.as_ref() else {
+            return 0;
+        };
+        map.values().filter(|p| p.evictable() && p.residency.is_resident()).cloned().collect()
+    };
+    if entries.is_empty() {
+        return 0;
+    }
+    let now = crate::host::now_ms();
+    let mut swept = 0u64;
+    for p in entries {
+        if p.residency.try_evict(now, idle_ms, || {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            p.queue_state.store(NOT_QUEUED, Ordering::Release);
+        }) {
+            swept += 1;
+        }
+    }
+    swept
 }
 
 /// The progress panel: the count, and a bar under it.
@@ -2732,6 +2819,9 @@ fn say_drained() {
             preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
+            evicted = residency::evicted(),
+            reloaded = residency::reloaded(),
+            resident_evictable = residency::resident_evictable(),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),

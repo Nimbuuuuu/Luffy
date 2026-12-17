@@ -550,7 +550,7 @@ export default {
   "Live game stats": "实时游戏数据",
   "Live reload is off.": "热重载已关闭。",
   "Loading bindings.ini…": "正在加载 bindings.ini…",
-  "Loads faster but new areas may stutter the first time.": "加载更快，但首次进入新区域时可能会卡顿。",
+  "Recommended. Loads drawn pipelines first, queues the rest in background, and evicts idle PSOs.": "推荐。优先加载已绘制的管线，其余在后台排队，并释放闲置的 PSO。",
   "Loads the bundled VI-Ultrawide mod by outcome: renders at your monitor's own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.": "加载 outcome 提供的 VI-Ultrawide 模组，以显示器自身的分辨率渲染（如 21:9、32:9），并适配游戏界面和菜单。配置见 ultrawide\\uw-options.ini。",
   "Local shadow quality": "局部阴影质量",
   "Locate Luffy.exe": "找到 Luffy.exe",

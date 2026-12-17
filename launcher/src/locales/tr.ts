@@ -485,7 +485,7 @@ export default {
   "Live game stats": "Canlı oyun istatistikleri",
   "Live reload is off.": "Betikleri otomatik yeniden yükleme kapalı.",
   "Loading bindings.ini…": "bindings.ini yükleniyor…",
-  "Loads faster but new areas may stutter the first time.": "Daha hızlı yüklenir ancak yeni bölgelere ilk girişte takılmalar olabilir.",
+  "Recommended. Loads drawn pipelines first, queues the rest in background, and evicts idle PSOs.": "Önerilen. Önce çizilen ardışık düzenleri yükler, kalanları arka planda sıraya alır ve boşta kalan PSO'ları kaldırır.",
   "Local shadow quality": "Yerel gölge kalitesi",
   "Locate Luffy.exe": "Luffy.exe dosyasını bul",
   "Long shadows": "Uzun gölgeler",

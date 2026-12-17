@@ -504,7 +504,7 @@ export default {
   "Limits how much video memory the game can use.": "Limita la memoria video che il gioco può usare.",
   "Live game stats": "Statistiche di gioco in tempo reale",
   "Loading bindings.ini…": "Caricamento di bindings.ini…",
-  "Loads faster but new areas may stutter the first time.": "Riduce i tempi di caricamento, ma la prima volta che entri in una nuova zona il gioco potrebbe andare a scatti.",
+  "Recommended. Loads drawn pipelines first, queues the rest in background, and evicts idle PSOs.": "Consigliato. Carica prima le pipeline usate, accoda il resto in background e rilascia i PSO inattivi.",
   "Local shadow quality": "Qualità delle ombre locali",
   "Locate Luffy.exe": "Trova Luffy.exe",
   "Long shadows": "Ombre lunghe",

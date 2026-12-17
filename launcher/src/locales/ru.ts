@@ -577,7 +577,7 @@ export default {
   "Live game stats": "Показатели игры в реальном времени",
   "Live reload is off.": "Автоперезагрузка скриптов отключена.",
   "Loading bindings.ini…": "Загрузка bindings.ini…",
-  "Loads faster but new areas may stutter the first time.": "Ускоряет загрузку, но при первом посещении новых мест возможны подтормаживания.",
+  "Recommended. Loads drawn pipelines first, queues the rest in background, and evicts idle PSOs.": "Рекомендуется. Сначала загружает нужные конвейеры, остальные ставит в фон и выгружает неактивные PSO.",
   "Loads the bundled VI-Ultrawide mod by outcome: renders at your monitor's own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.": "Встроенный мод VI-Ultrawide рендерит в разрешении монитора (21:9, 32:9) и подгоняет интерфейс и меню. Параметры находятся в ultrawide\\uw-options.ini.",
   "Local shadow quality": "Качество локальных теней",
   "Locate Luffy.exe": "Найти Luffy.exe",

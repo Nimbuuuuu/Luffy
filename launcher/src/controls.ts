@@ -239,7 +239,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
-    description: 'Loads faster but new areas may stutter the first time.',
+    description: 'Recommended. Loads drawn pipelines first, queues the rest in background, and evicts idle PSOs.',
     control: 'toggle',
   },
   {
