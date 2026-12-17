@@ -34,7 +34,49 @@
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
-/// A stretch of one program's code replaced by other code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum TileRole {
+    Writer,
+    Reader,
+}
+
+#[allow(dead_code)]
+pub(crate) struct WideTile {
+    pub role: TileRole,
+    pub code: Code,
+}
+
+const SHADOW_TILED: &[u64] = include!("by_hash/shadow_tiled.rs");
+pub(crate) const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
+
+pub(super) struct RayIdReads {
+    pub id_read: usize,
+    pub miss: u32,
+    pub reads: &'static [usize],
+}
+
+const RAY_ID_READS: &[(u64, RayIdReads)] = include!("by_hash/ray_id_reads.rs");
+
+pub(super) fn pairs_refused(c: &Container) -> bool {
+    pairs_refused_of(hash(c))
+}
+
+fn pairs_refused_of(h: u64) -> bool {
+    SHADOW_TILED.contains(&h) && !super::shadow_tiled_pairs()
+}
+
+pub(super) fn ray_id_reads_of(h: u64) -> Option<&'static RayIdReads> {
+    if !super::lower::ray_id_reads::on() {
+        return None;
+    }
+    RAY_ID_READS.iter().find(|e| e.0 == h).map(|e| &e.1)
+}
+
+pub(super) fn ray_id_reads() -> Option<&'static RayIdReads> {
+    ray_id_reads_of(current_hash())
+}
+
 pub(crate) struct Code {
     /// The key: the length in bytes and the FNV-1a (64-bit) of the program's GFX10 code as
     /// stored, which is what is replaced. (Containers that differ only around the code share a
@@ -62,7 +104,16 @@ const S_NOP: u32 = 0xBF80_0000;
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    code_rules_for(code.len(), code_key(code))
+    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_for(len, fnv).chain(wide_tiles_for(len, fnv))
+}
+
+pub(crate) fn wide_tiles_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let on = crate::wide_tiles::enabled();
+    WIDE_TILES
+        .iter()
+        .map(|t| &t.code)
+        .filter(move |r| on && r.len == len && r.fnv == fnv)
 }
 
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
@@ -530,7 +581,7 @@ pub(super) fn stripped_gone(c: &Container) -> bool {
 }
 
 fn stripped_gone_of(h: u64) -> bool {
-    STRIPPED_GONE.contains(&h)
+    STRIPPED_GONE.contains(&h) || pairs_refused_of(h)
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
@@ -545,6 +596,9 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    if SHADOW_TILED.contains(&h) {
+        return super::shadow_tiled_pairs().then_some(Rule::LanePairs);
+    }
     if ssr_prepass_of(h) {
         return Some(Rule::LanePairs);
     }
@@ -641,6 +695,22 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
+    if pairs_refused_of(h) {
+        f.u64(12);
+        any = true;
+    }
+    if let Some(RayIdReads {
+        id_read,
+        miss,
+        reads,
+    }) = ray_id_reads_of(h)
+    {
+        f.u64(13);
+        f.usize(*id_read);
+        f.u32(*miss);
+        f.list(reads, |f, &at| f.usize(at));
+        any = true;
+    }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -651,6 +721,17 @@ fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
     for rule in code_rules_for(len, fnv) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
+        f.usize(*len);
+        f.u64(*fnv);
+        f.usize(*from);
+        f.usize(*to);
+        f.list(words, |f, &w| f.u32(w));
+        f.bool(*every_host);
+        any = true;
+    }
+    for rule in wide_tiles_for(len, fnv) {
+        let Code { len, fnv, from, to, words, every_host } = rule;
+        f.u64(14);
         f.usize(*len);
         f.u64(*fnv);
         f.usize(*from);
