@@ -542,6 +542,35 @@ fn validator_open_reports_folder(state: State<'_, Launcher>) -> Reply<()> {
 }
 
 #[tauri::command]
+fn validator_inspector_status(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> serde_json::Value {
+    validator::inspector_status(&state.base, &state.runner, &config)
+}
+
+#[tauri::command]
+fn validator_inspector_arm(
+    state: State<'_, Launcher>,
+    request: validator::InspectorArmRequest,
+) -> Reply<crate::process::InspectorLaunchConfig> {
+    reply(validator::inspector_arm(&state.base, &state.runner, request))
+}
+
+#[tauri::command]
+fn validator_inspector_command(
+    state: State<'_, Launcher>,
+    request: validator::InspectorCommandRequest,
+) -> Reply<String> {
+    reply(validator::inspector_command(&state.base, request))
+}
+
+#[tauri::command]
+fn validator_inspector_read_bundle(bundle_dir: PathBuf) -> Reply<serde_json::Value> {
+    reply(validator::inspector_read_bundle(&bundle_dir))
+}
+
+#[tauri::command]
 fn list_mods(config: Config) -> mods::ModList {
     mods::list(&config)
 }
@@ -756,6 +785,10 @@ fn main() {
             validator_export_report,
             validator_read_image_data_url,
             validator_open_reports_folder,
+            validator_inspector_status,
+            validator_inspector_arm,
+            validator_inspector_command,
+            validator_inspector_read_bundle,
         ])
         .run(tauri::generate_context!())
         .expect("Luffy Launcher failed to start");

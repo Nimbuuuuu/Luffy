@@ -1,6 +1,7 @@
 mod discover;
 mod graphics;
 mod image_cmp;
+mod inspector;
 mod json;
 mod matrix;
 mod memory;
@@ -195,6 +196,23 @@ enum Cmd {
         runtime_exe: Option<PathBuf>,
         #[arg(long)]
         game_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect live Luffy Inspector telemetry, AI-friendly JSONL events, bug bundles, or send IPC commands.
+    Inspector {
+        #[arg(long)]
+        inspector_dir: Option<PathBuf>,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long, default_value_t = 30)]
+        tail: usize,
         #[arg(long)]
         json: bool,
     },
@@ -464,6 +482,44 @@ fn main() -> Result<()> {
                 for c in rep.cells.iter().take(12) {
                     println!("  {} -> {:?} ({})", c.id, c.status, c.detail);
                 }
+            }
+            Ok(())
+        }
+        Some(Cmd::Inspector {
+            inspector_dir,
+            command,
+            label,
+            reason,
+            enabled,
+            tail,
+            json,
+        }) => {
+            let disc = discover::discover_environment(None, None, None);
+            let dir = inspector::resolve_inspector_dir(
+                inspector_dir.as_deref(),
+                disc.data_dir.as_deref(),
+            );
+            if let Some(action) = command {
+                let path = inspector::send_command(
+                    &dir,
+                    &action,
+                    label.as_deref(),
+                    reason.as_deref(),
+                    enabled,
+                )?;
+                if !json {
+                    println!("Sent Inspector command '{}' -> {}", action, path.display());
+                }
+            }
+            let status = inspector::read_status(&dir, tail);
+            if json {
+                println!("{}", status.to_pretty());
+            } else {
+                let bundles = status.get("bundles").and_then(json::Json::as_arr).map_or(0, <[json::Json]>::len);
+                let events = status.get("recentEvents").and_then(json::Json::as_arr).map_or(0, <[json::Json]>::len);
+                println!("Inspector Dir : {}", dir.display());
+                println!("Live Active   : {}", status.get("liveStatusExists").and_then(json::Json::as_bool).unwrap_or(false));
+                println!("Recent Events : {events} | Saved Bundles: {bundles}");
             }
             Ok(())
         }

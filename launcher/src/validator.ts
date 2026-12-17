@@ -6,6 +6,7 @@ import type { Config } from './types'
 
 export type ValidatorPage =
   | 'overview'
+  | 'inspector'
   | 'reference'
   | 'graphics'
   | 'rt'
@@ -18,6 +19,7 @@ export type ValidatorPage =
 
 const PAGES: { id: ValidatorPage; label: string }[] = [
   { id: 'overview', label: 'Overview' },
+  { id: 'inspector', label: 'Inspector' },
   { id: 'reference', label: 'Xbox Reference' },
   { id: 'graphics', label: 'Graphics' },
   { id: 'rt', label: 'Ray Tracing' },
@@ -107,6 +109,15 @@ const st = {
   buildDiff: null as any,
   reports: [] as ReportEntry[],
   initialized: false,
+  inspArmed: false,
+  inspAnomalies: true,
+  inspAutoCapture: false,
+  inspGpuPasses: true,
+  inspHotkeys: 'bug=Ctrl+Shift+F8,rec=Ctrl+Shift+F9,scene=Ctrl+Shift+F10,bundle=Ctrl+Shift+F11',
+  inspSceneLabel: '',
+  inspStatus: null as any,
+  inspBundle: null as any,
+  inspTimer: null as number | null,
 }
 
 export function isValidatorActive(): boolean {
@@ -202,7 +213,48 @@ async function refreshDiscovery(cfg: Config, refreshUi: () => void): Promise<voi
   } catch {
     // Keep last discovery
   }
+  if (st.page === 'inspector') {
+    await refreshInspector(cfg, refreshUi, true)
+    return
+  }
   refreshUi()
+}
+
+async function refreshInspector(cfg: Config, refreshUi: () => void, forceRender = false): Promise<void> {
+  try {
+    const res = await invoke<any>('validator_inspector_status', { config: cfg })
+    st.inspStatus = res
+    if (res?.armConfig && !st.inspArmed && res.armConfig.armed) {
+      st.inspArmed = true
+    }
+  } catch {
+    // Keep previous Inspector status
+  }
+  const activeTag = document.activeElement?.tagName
+  const editingInput = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT'
+  if (forceRender || !editingInput) {
+    refreshUi()
+  }
+}
+
+function syncInspectorPolling(cfg: Config, refreshUi: () => void): void {
+  if (st.page === 'inspector') {
+    if (st.inspTimer === null) {
+      st.inspTimer = window.setInterval(() => {
+        if (st.page !== 'inspector') {
+          if (st.inspTimer !== null) {
+            clearInterval(st.inspTimer)
+            st.inspTimer = null
+          }
+          return
+        }
+        void refreshInspector(cfg, refreshUi)
+      }, 1500)
+    }
+  } else if (st.inspTimer !== null) {
+    clearInterval(st.inspTimer)
+    st.inspTimer = null
+  }
 }
 
 async function refreshValidatorReports(refreshUi: () => void): Promise<void> {
@@ -236,6 +288,7 @@ export function renderValidator(cfg: Config): string {
   const body = (() => {
     switch (st.page) {
       case 'overview': return renderOverview(cfg)
+      case 'inspector': return renderInspector(cfg)
       case 'reference': return renderReference()
       case 'graphics': return renderGraphics()
       case 'rt': return renderRayTracing()
@@ -795,6 +848,165 @@ function renderBuildCompare(): string {
     </div>`
 }
 
+function renderInspector(cfg: Config): string {
+  const status = st.inspStatus
+  const live = status?.liveStatus
+  const s = live?.sample
+  const gpu = live?.gpu
+  const hotkeys = live?.hotkeys
+  const passes = live?.gpu_passes
+  const anomalies: any[] = live?.recent_anomalies ?? []
+  const events: any[] = status?.events ?? []
+  const bundles: any[] = status?.bundles ?? []
+  const b = st.inspBundle
+  const isLive = Boolean(s && live?.ts_ms && Date.now() - live.ts_ms < 8000)
+
+  return `
+    <div class="val-shell">
+      <section class="card">
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-label">Luffy Inspector — Live Playtesting &amp; Anomaly Companion</span>
+            <p class="setting-desc">
+              Status: ${isLive ? `<span class="val-badge pass">Live PID ${live.pid}</span>` : st.inspArmed ? `<span class="val-badge luffy_runtime_setting">Armed for Next Play</span>` : `<span class="val-badge">Idle (Zero Overhead)</span>`} ·
+              GPU: <b>${esc(gpu?.name || 'NVIDIA RTX (starts on instrumented launch)')}</b>${gpu?.driver ? ` (${esc(gpu.driver)})` : ''} ·
+              Dir: <code>${esc(status?.inspectorDir || (cfg.paths.dataDir ? `${cfg.paths.dataDir}\\inspector` : 'auto'))}</code>
+            </p>
+            <p class="setting-desc">
+              Active Hotkeys:
+              Bug <b>${esc(hotkeys?.bug_capture || 'Ctrl+Shift+F8')}</b> ·
+              Rec <b>${esc(hotkeys?.toggle_recording || 'Ctrl+Shift+F9')}</b> ·
+              Scene <b>${esc(hotkeys?.mark_scene || 'Ctrl+Shift+F10')}</b> ·
+              Bundle <b>${esc(hotkeys?.export_bundle || 'Ctrl+Shift+F11')}</b>
+              <span style="opacity:0.75">(Modifiers avoid collisions with bare F8–F10 runtime bindings)</span>
+            </p>
+          </div>
+          <div class="setting-control-cell" style="flex-wrap:wrap;gap:6px">
+            <button type="button" class="btn sm ${st.inspArmed ? '' : 'primary'}" data-val-action="insp-arm">
+              ${icons.shieldCheck}<span>${st.inspArmed ? 'Disarm Play Instrumentation' : 'Arm Inspector for Play'}</span>
+            </button>
+            <button type="button" class="btn sm" data-val-action="insp-refresh">${icons.refresh}<span>Refresh</span></button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="val-checks-row">
+            <label class="val-check-pill"><input type="checkbox" id="insp-opt-anomalies"${st.inspAnomalies ? ' checked' : ''}> Anomaly Probe (White/Black/NaN/Banding)</label>
+            <label class="val-check-pill"><input type="checkbox" id="insp-opt-autocap"${st.inspAutoCapture ? ' checked' : ''}> Auto-Capture Bug on Anomaly</label>
+            <label class="val-check-pill"><input type="checkbox" id="insp-opt-passes"${st.inspGpuPasses ? ' checked' : ''}> GPU Pass Timers</label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-label">Hotkeys &amp; Live Runtime Controls</span>
+            <p class="setting-desc">Preset spec (comma-separated, e.g. <code>bug=Ctrl+Shift+F8</code> or <code>bare</code>).</p>
+          </div>
+          <div class="setting-control-cell" style="flex-wrap:wrap;gap:6px">
+            <input type="text" id="insp-hotkeys-input" class="input" style="min-width:340px" value="${esc(st.inspHotkeys)}" />
+            <button type="button" class="btn sm" data-val-action="insp-apply-hotkeys">Apply Hotkeys</button>
+            <input type="text" id="insp-scene-label" class="input" placeholder="Scene label (e.g. beach_drive)" value="${esc(st.inspSceneLabel)}" />
+            <button type="button" class="btn sm" data-val-action="insp-mark-scene">Mark Scene (F10)</button>
+            <button type="button" class="btn sm primary" data-val-action="insp-capture-bug">Capture Bug (F8)</button>
+            <button type="button" class="btn sm" data-val-action="insp-toggle-rec">${live?.recording_active === false ? 'Resume Rec (F9)' : 'Pause Rec (F9)'}</button>
+            <button type="button" class="btn sm" data-val-action="insp-export-bundle">Export Bundle (F11)</button>
+          </div>
+        </div>
+      </section>
+
+      ${s ? `
+        <div class="val-kpi-grid">
+          <div class="val-kpi">
+            <span class="val-kpi-label">Rendered / Displayed FPS</span>
+            <span class="val-kpi-val">${Number(s.rendered_fps).toFixed(1)} / ${Number(s.displayed_fps).toFixed(1)} FPS</span>
+            <span class="val-kpi-sub">${Number(s.dt_ms).toFixed(2)} ms · FG: ${esc(s.fg_backend)} (×${s.fg_multiplier})</span>
+          </div>
+          <div class="val-kpi">
+            <span class="val-kpi-label">CPU Submit &amp; Sync Waits</span>
+            <span class="val-kpi-val">CPU ${Number(s.cpu_submit_ms).toFixed(2)} ms</span>
+            <span class="val-kpi-sub">GPU Wait ${Number(s.gpu_wait_ms).toFixed(2)} · Thin ${Number(s.thin_wait_ms).toFixed(2)} · PSO ${Number(s.pso_wait_ms).toFixed(2)} · Reflex ${Number(s.reflex_ms).toFixed(2)} ms</span>
+          </div>
+          <div class="val-kpi">
+            <span class="val-kpi-label">VRAM &amp; Residency</span>
+            <span class="val-kpi-val">${Number(s.vram_used_mb).toFixed(0)} / ${Number(s.vram_budget_mb).toFixed(0)} MiB</span>
+            <span class="val-kpi-sub">Copies: ${Number(s.copies_pool_mb).toFixed(0)} · Streamed: ${Number(s.streamed_pool_mb).toFixed(0)} · RAM WS: ${Number(s.ram_working_set_mb).toFixed(0)} MiB · Pressure L${s.pressure_level}</span>
+          </div>
+          <div class="val-kpi">
+            <span class="val-kpi-label">Resolution, RT &amp; Pipelines</span>
+            <span class="val-kpi-val">${s.internal_res?.[0]}×${s.internal_res?.[1]} → ${s.output_res?.[0]}×${s.output_res?.[1]}</span>
+            <span class="val-kpi-sub">${esc(s.upscaler)} · RT: ${s.rt_active ? 'Active' : 'Inactive'} · PSOs: ${Number(s.made_pso) + Number(s.loaded_pso)} (${s.making_pso} compiling)</span>
+          </div>
+        </div>
+      ` : '<div class="empty-state">No live Inspector telemetry yet. Click "Arm Inspector for Play" then launch Play to stream 30s rolling ring buffers, anomalies, and instant bug bundles.</div>'}
+
+      <div class="val-kpi-grid">
+        <section class="card">
+          <div class="card-title">Recent Anomalies (${anomalies.length})</div>
+          ${anomalies.length ? `
+            <table class="val-table">
+              <thead><tr><th>Frame</th><th>Anomaly</th><th>Severity</th><th>Detail</th></tr></thead>
+              <tbody>
+                ${anomalies.map(a => `<tr><td>${a.frame}</td><td><b>${esc(a.kind)}</b></td><td>${badge(a.severity)}</td><td>${esc(a.detail)}</td></tr>`).join('')}
+              </tbody>
+            </table>
+          ` : '<div class="empty-state">No anomalies flagged in rolling buffer.</div>'}
+        </section>
+
+        <section class="card">
+          <div class="card-title">Top GPU Passes ${passes ? `(Gfx ${Number(passes.gfx_ms).toFixed(2)} ms · RT ${Number(passes.rt_ms).toFixed(2)} ms)` : ''}</div>
+          ${passes?.passes?.length ? `
+            <table class="val-table">
+              <thead><tr><th>Pass</th><th>Queue</th><th>Avg ms</th><th>RT</th></tr></thead>
+              <tbody>
+                ${passes.passes.slice(0, 10).map((p: any) => `<tr><td>${esc(p.name)}</td><td>${esc(p.queue)}</td><td>${Number(p.avg_ms).toFixed(3)}</td><td>${p.is_rt ? 'Yes' : '-'}</td></tr>`).join('')}
+              </tbody>
+            </table>
+          ` : '<div class="empty-state">Enable GPU Pass Timers or Start Capture to display per-pass timings.</div>'}
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="card-title">Captured Bug &amp; Diagnostic Bundles (${bundles.length})</div>
+        ${bundles.length ? bundles.map(item => `
+          <div class="runtime-row">
+            <div class="runtime-info">
+              <div class="runtime-title-line">
+                <span class="dot ${item.kind === 'bug' ? 'warn' : 'ok'}"></span>
+                <span class="runtime-title">${esc(item.name)}</span>
+                <span class="runtime-tag">${esc(item.kind.toUpperCase())}</span>
+                ${item.hasScreenshot ? '<span class="val-badge pass">PNG</span>' : ''}
+              </div>
+              <p class="runtime-detail">${esc(item.metadata?.reason || '')} · Frame ${esc(String(item.metadata?.frame ?? '-'))} · <bdi dir="ltr">${esc(item.path)}</bdi></p>
+            </div>
+            <div class="runtime-actions">
+              <button type="button" class="btn sm" data-insp-bundle="${esc(item.path)}">Inspect Bundle</button>
+            </div>
+          </div>
+        `).join('') : '<div class="empty-state">No Inspector bundles saved yet. Press Ctrl+Shift+F8 (or click Capture Bug) during gameplay.</div>'}
+      </section>
+
+      ${b ? `
+        <section class="card">
+          <div class="card-title">Bundle Preview — <bdi dir="ltr">${esc(b.bundleDir)}</bdi></div>
+          <p class="setting-desc">
+            Telemetry Samples (30s): <b>${b.telemetryCount ?? 0}</b> ·
+            Sanitized Inputs: <b>${Array.isArray(b.inputs) ? b.inputs.length : 0}</b> ·
+            Scene: <b>${esc(b.metadata?.scene_marker || 'none')}</b>
+          </p>
+          ${b.screenshotDataUrl ? `<img src="${b.screenshotDataUrl}" alt="Captured Swapchain Screenshot" style="max-width:100%;max-height:340px;border-radius:var(--r);border:1px solid var(--border);margin:8px 0" />` : '<p class="setting-desc">No screenshot PNG found in this bundle yet (wait one frame after pressing hotkey).</p>'}
+          ${b.logTail ? `<details class="val-disclosure" open><summary>Runtime Log Tail</summary><pre class="code-preview" style="max-height:220px;overflow:auto;font-size:11.5px">${esc(b.logTail)}</pre></details>` : ''}
+        </section>
+      ` : ''}
+
+      ${events.length ? `
+        <section class="card">
+          <div class="card-title">AI-Readable Event Stream (Latest ${events.length} JSONL events)</div>
+          <pre class="code-preview" style="max-height:200px;overflow:auto;font-size:11.5px">${esc(events.map(e => JSON.stringify(e)).join('\n'))}</pre>
+        </section>
+      ` : ''}
+    </div>`
+}
+
 function renderReports(): string {
   return `
     <div class="val-shell">
@@ -834,7 +1046,18 @@ export async function handleValidatorClick(
 ): Promise<boolean> {
   if (button.dataset.valPage) {
     st.page = button.dataset.valPage as ValidatorPage
+    if (st.page === 'inspector') {
+      void refreshInspector(cfg, refreshUi, true)
+    }
+    syncInspectorPolling(cfg, refreshUi)
     refreshUi()
+    return true
+  }
+  if (button.dataset.inspBundle) {
+    try {
+      st.inspBundle = await invoke('validator_inspector_read_bundle', { bundleDir: button.dataset.inspBundle })
+      refreshUi()
+    } catch (e) { showNotice(e, true) }
     return true
   }
   if (button.dataset.valMark) {
@@ -1048,6 +1271,68 @@ export async function handleValidatorClick(
       case 'refresh-reports':
         await refreshValidatorReports(refreshUi)
         break
+      case 'insp-arm': {
+        st.inspArmed = !st.inspArmed
+        await invoke('validator_inspector_arm', {
+          request: {
+            armed: st.inspArmed,
+            anomalies: st.inspAnomalies,
+            autoCapture: st.inspAutoCapture,
+            gpuPasses: st.inspGpuPasses,
+            hotkeys: st.inspHotkeys,
+            config: cfg,
+          },
+        })
+        await refreshInspector(cfg, refreshUi, true)
+        showNotice(st.inspArmed ? 'Luffy Inspector armed for next Play launch.' : 'Luffy Inspector disarmed for zero-overhead gameplay.')
+        break
+      }
+      case 'insp-refresh':
+        await refreshInspector(cfg, refreshUi, true)
+        break
+      case 'insp-capture-bug':
+        await invoke('validator_inspector_command', {
+          request: { action: 'capture_bug', reason: 'launcher_button', config: cfg },
+        })
+        showNotice('Triggered Inspector Bug Capture (screenshot + 30s rings + state).')
+        setTimeout(() => { void refreshInspector(cfg, refreshUi, true) }, 700)
+        break
+      case 'insp-toggle-rec':
+        await invoke('validator_inspector_command', {
+          request: { action: 'toggle_recording', config: cfg },
+        })
+        setTimeout(() => { void refreshInspector(cfg, refreshUi, true) }, 400)
+        break
+      case 'insp-mark-scene':
+        await invoke('validator_inspector_command', {
+          request: { action: 'mark_scene', label: st.inspSceneLabel || null, config: cfg },
+        })
+        showNotice(`Marked Inspector scene${st.inspSceneLabel ? `: ${st.inspSceneLabel}` : ''}.`)
+        setTimeout(() => { void refreshInspector(cfg, refreshUi, true) }, 400)
+        break
+      case 'insp-export-bundle':
+        await invoke('validator_inspector_command', {
+          request: { action: 'export_bundle', reason: 'launcher_export', config: cfg },
+        })
+        showNotice('Triggered Inspector Diagnostic Bundle export.')
+        setTimeout(() => { void refreshInspector(cfg, refreshUi, true) }, 700)
+        break
+      case 'insp-apply-hotkeys':
+        await invoke('validator_inspector_arm', {
+          request: {
+            armed: st.inspArmed,
+            anomalies: st.inspAnomalies,
+            autoCapture: st.inspAutoCapture,
+            gpuPasses: st.inspGpuPasses,
+            hotkeys: st.inspHotkeys,
+            config: cfg,
+          },
+        })
+        await invoke('validator_inspector_command', {
+          request: { action: 'set_hotkeys', reason: st.inspHotkeys, config: cfg },
+        }).catch(() => {})
+        showNotice('Updated Luffy Inspector hotkey specification.')
+        break
     }
   } catch (e) {
     st.active = false
@@ -1067,6 +1352,11 @@ export function handleValidatorInputChange(target: HTMLElement): boolean {
   if (target.id === 'val-opt-debug' && target instanceof HTMLInputElement) { st.debugLayer = target.checked; return true }
   if (target.id === 'val-opt-bench' && target instanceof HTMLInputElement) { st.benchPipelines = target.checked; return true }
   if (target.id === 'val-opt-matrix' && target instanceof HTMLInputElement) { st.includeMatrix = target.checked; return true }
+  if (target.id === 'insp-opt-anomalies' && target instanceof HTMLInputElement) { st.inspAnomalies = target.checked; return true }
+  if (target.id === 'insp-opt-autocap' && target instanceof HTMLInputElement) { st.inspAutoCapture = target.checked; return true }
+  if (target.id === 'insp-opt-passes' && target instanceof HTMLInputElement) { st.inspGpuPasses = target.checked; return true }
+  if (target.id === 'insp-hotkeys-input' && target instanceof HTMLInputElement) { st.inspHotkeys = target.value; return true }
+  if (target.id === 'insp-scene-label' && target instanceof HTMLInputElement) { st.inspSceneLabel = target.value; return true }
   if (target.id === 'val-overlay-slider' && target instanceof HTMLInputElement) {
     const pct = Number(target.value)
     st.overlayOpacity = pct

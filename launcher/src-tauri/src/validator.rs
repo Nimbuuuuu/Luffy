@@ -519,7 +519,7 @@ pub fn start_capture(
     let instrumented = !already_running_uninstrumented;
     let capture_warning = if already_running_uninstrumented {
         Some(format!(
-            "GTA VI (PID {}) is already running WITHOUT validator telemetry (LARP_VALIDATOR_LOG). GPU pass timings (DXR/raster), PSO stalls & CardMem events will be missing. Close the game, click Guided Benchmark / Auto Capture FIRST, then click Play.",
+            "Target runtime (PID {}) is already running WITHOUT validator telemetry (LARP_VALIDATOR_LOG). GPU pass timings (DXR/raster), PSO stalls & CardMem events will be missing. Close the runtime, click Guided Benchmark / Auto Capture FIRST, then click Play.",
             active_pid.unwrap()
         ))
     } else {
@@ -1237,6 +1237,197 @@ fn encode_base64(input: &[u8]) -> String {
         out.push(if chunk.len() > 2 { TBL[(n & 0x3f) as usize] as char } else { '=' });
     }
     out
+}
+
+pub fn resolve_inspector_dir(base: &Path, config: &crate::config::Config) -> PathBuf {
+    if let Some(env) = std::env::var_os("LARP_INSPECTOR_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return env;
+    }
+    if !config.paths.data_dir.as_os_str().is_empty() {
+        return config.paths.data_dir.join("inspector");
+    }
+    base.join("inspector")
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectorArmRequest {
+    pub armed: bool,
+    pub anomalies: bool,
+    pub auto_capture: bool,
+    pub gpu_passes: bool,
+    pub hotkeys: String,
+    pub config: crate::config::Config,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectorCommandRequest {
+    pub action: String,
+    pub label: Option<String>,
+    pub reason: Option<String>,
+    pub enabled: Option<bool>,
+    pub hotkeys_json: Option<serde_json::Value>,
+    pub config: crate::config::Config,
+}
+
+pub fn inspector_arm(
+    base: &Path,
+    process_runner: &crate::process::Runner,
+    req: InspectorArmRequest,
+) -> Result<crate::process::InspectorLaunchConfig> {
+    let dir = resolve_inspector_dir(base, &req.config);
+    if req.armed {
+        fs::create_dir_all(&dir)?;
+        if !req.hotkeys.trim().is_empty() {
+            // Also persist hotkeys spec for reload consistency
+            let _ = fs::write(dir.join("hotkeys-spec.txt"), req.hotkeys.trim().as_bytes());
+        }
+    }
+    let cfg = crate::process::InspectorLaunchConfig {
+        armed: req.armed,
+        anomalies: req.anomalies,
+        auto_capture: req.auto_capture,
+        gpu_passes: req.gpu_passes,
+        hotkeys: req.hotkeys,
+    };
+    process_runner.set_inspector_launch(cfg.clone());
+    Ok(cfg)
+}
+
+pub fn inspector_command(base: &Path, req: InspectorCommandRequest) -> Result<String> {
+    let dir = resolve_inspector_dir(base, &req.config);
+    fs::create_dir_all(&dir)?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("action".into(), serde_json::Value::String(req.action.clone()));
+    if let Some(l) = req.label.filter(|s| !s.is_empty()) {
+        payload.insert("label".into(), serde_json::Value::String(l));
+    }
+    if let Some(r) = req.reason.filter(|s| !s.is_empty()) {
+        payload.insert("reason".into(), serde_json::Value::String(r));
+    }
+    if let Some(b) = req.enabled {
+        payload.insert("enabled".into(), serde_json::Value::Bool(b));
+    }
+    if let Some(hk) = req.hotkeys_json {
+        let hk_str = serde_json::to_string_pretty(&hk)?;
+        let _ = fs::write(dir.join("hotkeys.json"), hk_str.as_bytes());
+        if let Some(obj) = hk.as_object() {
+            for (k, v) in obj {
+                payload.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    payload.insert("source".into(), serde_json::Value::String("wavelauncher".into()));
+    let cmd_path = dir.join("command.json");
+    let tmp = dir.join("command.json.tmp");
+    fs::write(&tmp, serde_json::to_string(&payload)?.as_bytes())?;
+    fs::rename(&tmp, &cmd_path)?;
+    Ok(cmd_path.display().to_string())
+}
+
+pub fn inspector_status(
+    base: &Path,
+    process_runner: &crate::process::Runner,
+    config: &crate::config::Config,
+) -> serde_json::Value {
+    let dir = resolve_inspector_dir(base, config);
+    let arm_cfg = process_runner.get_inspector_launch();
+    let live_path = dir.join("live-status.json");
+    let live_status = fs::read_to_string(&live_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+
+    let mut events = Vec::new();
+    if let Ok(txt) = fs::read_to_string(dir.join("inspector-events.jsonl")) {
+        let lines: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
+        let start = lines.len().saturating_sub(30);
+        for line in lines[start..].iter().rev() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                events.push(val);
+            }
+        }
+    }
+
+    let mut bundles = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir.join("bundles")) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        for bdir in dirs.into_iter().take(25) {
+            let name = bdir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_owned();
+            let kind = if name.starts_with("bug-") { "bug" } else { "diag" };
+            let meta = fs::read_to_string(bdir.join("metadata.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let shot = bdir.join("screenshot.png");
+            bundles.push(serde_json::json!({
+                "name": name,
+                "kind": kind,
+                "path": bdir.display().to_string(),
+                "hasScreenshot": shot.is_file(),
+                "screenshotPath": shot.is_file().then(|| shot.display().to_string()),
+                "metadata": meta,
+            }));
+        }
+    }
+
+    serde_json::json!({
+        "inspectorDir": dir.display().to_string(),
+        "armConfig": arm_cfg,
+        "liveStatus": live_status,
+        "events": events,
+        "bundles": bundles,
+    })
+}
+
+pub fn inspector_read_bundle(bundle_dir: &Path) -> Result<serde_json::Value> {
+    ensure!(bundle_dir.is_dir(), "Bundle directory does not exist");
+    let metadata = fs::read_to_string(bundle_dir.join("metadata.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let render_state = fs::read_to_string(bundle_dir.join("render-state.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let inputs = fs::read_to_string(bundle_dir.join("inputs-30s.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let telemetry_lines: Vec<serde_json::Value> = fs::read_to_string(bundle_dir.join("telemetry-30s.jsonl"))
+        .map(|t| {
+            let lines: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).collect();
+            let tail_start = lines.len().saturating_sub(20);
+            lines[tail_start..]
+                .iter()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let telemetry_count = fs::read_to_string(bundle_dir.join("telemetry-30s.jsonl"))
+        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+    let log_tail = fs::read_to_string(bundle_dir.join("runtime-log-tail.txt")).ok();
+    let screenshot = bundle_dir.join("screenshot.png");
+    let screenshot_data_url = if screenshot.is_file() {
+        read_image_data_url(&screenshot).ok()
+    } else {
+        None
+    };
+    Ok(serde_json::json!({
+        "bundleDir": bundle_dir.display().to_string(),
+        "metadata": metadata,
+        "renderState": render_state,
+        "inputs": inputs,
+        "telemetryCount": telemetry_count,
+        "telemetryTail": telemetry_lines,
+        "logTail": log_tail,
+        "screenshotDataUrl": screenshot_data_url,
+    }))
 }
 
 #[cfg(test)]

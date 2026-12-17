@@ -63,15 +63,34 @@ struct Active {
     validator_jsonl: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectorLaunchConfig {
+    pub armed: bool,
+    pub anomalies: bool,
+    pub auto_capture: bool,
+    pub gpu_passes: bool,
+    pub hotkeys: String,
+}
+
 #[derive(Clone, Default)]
 pub struct Runner {
     active: Arc<Mutex<Active>>,
     validator_launch: Arc<Mutex<Option<(PathBuf, Vec<(String, String)>)>>>,
+    inspector_launch: Arc<Mutex<InspectorLaunchConfig>>,
 }
 
 impl Runner {
     pub fn set_validator_launch(&self, cfg: Option<(PathBuf, Vec<(String, String)>)>) {
         *self.validator_launch.lock().unwrap() = cfg;
+    }
+
+    pub fn set_inspector_launch(&self, cfg: InspectorLaunchConfig) {
+        *self.inspector_launch.lock().unwrap() = cfg;
+    }
+
+    pub fn get_inspector_launch(&self) -> InspectorLaunchConfig {
+        self.inspector_launch.lock().unwrap().clone()
     }
 
     pub fn active_instrumentation(&self) -> (Option<u32>, bool, Option<PathBuf>) {
@@ -975,6 +994,7 @@ impl Runner {
         let mut first = prepare_command(&config, &root, kind)?;
         let mut active_jsonl = None;
         if kind == Kind::Play {
+            let insp_dir = config.paths.data_dir.join("inspector");
             let vcfg = self.validator_launch.lock().unwrap().clone();
             if let Some((telemetry_log, extra_env)) = vcfg {
                 if let Some(parent) = telemetry_log.parent() {
@@ -982,11 +1002,32 @@ impl Runner {
                 }
                 first
                     .env("LARP_VALIDATOR_LOG", &telemetry_log)
-                    .env("LARP_VALIDATOR_GPU_PASSES", "1");
+                    .env("LARP_VALIDATOR_GPU_PASSES", "1")
+                    .env("LARP_INSPECTOR", "1")
+                    .env("LARP_INSPECTOR_DIR", &insp_dir);
                 for (k, v) in extra_env {
                     first.env(k, v);
                 }
                 active_jsonl = Some(telemetry_log);
+            }
+            let icfg = self.inspector_launch.lock().unwrap().clone();
+            if icfg.armed {
+                let _ = fs::create_dir_all(&insp_dir);
+                first
+                    .env("LARP_INSPECTOR", "1")
+                    .env("LARP_INSPECTOR_DIR", &insp_dir);
+                if icfg.anomalies {
+                    first.env("LARP_INSPECTOR_ANOMALIES", "1");
+                }
+                if icfg.auto_capture {
+                    first.env("LARP_INSPECTOR_AUTO_CAPTURE", "1");
+                }
+                if icfg.gpu_passes {
+                    first.env("LARP_INSPECTOR_GPU_PASSES", "1");
+                }
+                if !icfg.hotkeys.trim().is_empty() {
+                    first.env("LARP_INSPECTOR_HOTKEYS", icfg.hotkeys.trim());
+                }
             }
             settings::save(&config.paths.data_dir, &changes)?;
         }
