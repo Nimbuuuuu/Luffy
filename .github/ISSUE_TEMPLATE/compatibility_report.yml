@@ -1,0 +1,36 @@
+name: Compatibility Report
+description: Report title behavior, Xbox Series S/X profile accuracy, controller input, audio, or save handling compatibility.
+title: "[Compat]: "
+labels: ["compatibility"]
+body:
+  - type: input
+    id: commit
+    attributes:
+      label: Luffy Version & Commit SHA
+      placeholder: dev / <commit-sha>
+    validations:
+      required: true
+  - type: dropdown
+    id: console_profile
+    attributes:
+      label: Console Compatibility Profile
+      options:
+        - Xbox Series S
+        - Xbox Series X
+        - Luffy Native Accuracy
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Working Systems vs Broken Behavior
+      description: Detail rendering, hardware ray tracing, foliage/glass fidelity, controller/M+KB input, audio, and save state status.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Output of `.\Luffy.exe config` & `.\luffy-gpu-check.exe`
+      placeholder: Paste sanitized summary of GPU/DXR tier and effective graphics settings.
+    validations:
+      required: false

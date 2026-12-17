@@ -1,0 +1,33 @@
+name: Crash Report
+description: Report a runtime hang, process termination, pagefile exhaustion, or DXR/D3D12 device removal (`0x887A0005` / `0x887A0006`).
+title: "[Crash]: "
+labels: ["crash", "bug"]
+body:
+  - type: input
+    id: commit
+    attributes:
+      label: Luffy Version & Commit SHA
+      placeholder: dev / <commit-sha>
+    validations:
+      required: true
+  - type: input
+    id: exit_code
+    attributes:
+      label: Exit Code / Error Message
+      placeholder: "0x887A0006 (DXGI_ERROR_DEVICE_HUNG) or os error 1455"
+    validations:
+      required: true
+  - type: input
+    id: specs
+    attributes:
+      label: System Specs & Pagefile Configuration
+      placeholder: "RTX 5060 8 GB, Driver 572.xx, 16 GB RAM, Pagefile System Managed (40 GB free)"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Runtime Log Tail & Reproduction Context
+      description: Paste the tail of `launcher.log` / `Luffy.Dev.exe` output (ensure no personal usernames/paths remain before posting).
+    validations:
+      required: true

@@ -1,0 +1,48 @@
+name: Performance Report
+description: Report frame drops, stutter events, VRAM pressure, Pool::Copies growth, or slow pipeline compilation.
+title: "[Perf]: "
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please attach a **Luffy Validator Diagnostic Bundle** (`.zip`) captured with **Start Auto Capture** or **Guided 120s Benchmark** armed before clicking Play.
+        Remember to distinguish actual rendered FPS from frame generation displayed FPS.
+  - type: input
+    id: commit
+    attributes:
+      label: Luffy Version & Commit SHA
+      placeholder: dev / <commit-sha>
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: CPU, System RAM, Windows Build & NVIDIA RTX GPU
+      placeholder: Ryzen 7 / i7 (32 GB RAM), Windows 11 24H2, RTX 5060 8 GB
+    validations:
+      required: true
+  - type: input
+    id: metrics
+    attributes:
+      label: Measured Rendered FPS, P95/P99 Frame Times & VRAM Usage
+      placeholder: "Walking 29.6 FPS | Driving 24.8 FPS | P95 44.1 ms | VRAM 6.8/7.2 GB (Copies 490 MB)"
+    validations:
+      required: true
+  - type: dropdown
+    id: cache_state
+    attributes:
+      label: Pipeline Cache State
+      options:
+        - Warm Cache (second+ launch with warm-manifest-v1.bin)
+        - Cold Cache (fresh cache directory)
+        - Post-Driver Update
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Scene Description & Validator Bottleneck Ranking
+      description: Paste `bottlenecks.md` or Inspector startup/PSO metrics (`first_frame_ms`, `playable_world_ms`, `first_use_stalls`).
+    validations:
+      required: true

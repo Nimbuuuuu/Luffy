@@ -1,0 +1,58 @@
+name: Rendering Bug Report
+description: Report graphical corruption, foliage shadow artifacts, white/black frames, transparency/glass issues, or RT defects.
+title: "[Render]: "
+labels: ["rendering", "bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please attach a **Luffy Inspector Bug Bundle** (`Ctrl+Shift+F8` in gameplay or `Validator -> Inspector -> Capture Bug`) containing `screenshot.png`, `metadata.json`, `telemetry-30s.jsonl`, and `render-state.json`.
+  - type: input
+    id: commit
+    attributes:
+      label: Luffy Version & Commit SHA
+      description: Found in `BUILD_INFO.txt` inside `Luffy-win64`, or in `metadata.json` -> `build_id`.
+      placeholder: dev / <commit-sha>
+    validations:
+      required: true
+  - type: input
+    id: gpu_driver
+    attributes:
+      label: NVIDIA RTX GPU, VRAM & Driver Version
+      placeholder: RTX 5060 Laptop GPU 8 GB — Driver 572.xx
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Graphics & Console Profile
+      options:
+        - Xbox Series S Reference (Accuracy)
+        - Xbox Series X Reference (Accuracy)
+        - Luffy Native Resolution Test Mode
+        - Custom / Performance
+    validations:
+      required: true
+  - type: input
+    id: resolution_rt
+    attributes:
+      label: Internal & Output Resolution, Ray Tracing & Reconstruction
+      placeholder: "1920x1200 -> 2560x1600 | RT: Hardware On | Reconstruction: Original Title TAAU | DLSS: Off | FG: Off"
+    validations:
+      required: true
+  - type: textarea
+    id: artifact
+    attributes:
+      label: Observed Rendering Defect & Reproduction Steps
+      description: Describe what appeared on screen, whether `LARP_INSPECTOR_ANOMALIES=1` flagged an anomaly, and exact steps to reproduce.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission Checks
+      options:
+        - label: Attached Inspector bug bundle (`screenshot.png` + `metadata.json` + `render-state.json`)
+          required: true
+        - label: Verified `.\luffy-gpu-check.exe` passes on this driver without errors
+          required: false
