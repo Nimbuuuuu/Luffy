@@ -346,6 +346,23 @@ impl Pending {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test(key: &str) -> Pending {
+        Pending {
+            shaders: Vec::new(),
+            graphics: None,
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            preload_tier: AtomicU8::new(TIER_NONE),
+            made: OnceLock::new(),
+            key: key.to_owned(),
+            asked: AtomicU64::new(u64::MAX),
+            warmed: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            dropped: Mutex::new(None),
+            base: None,
+        }
+    }
+
     /// What the quad mask variant of `base`'s host pipeline is made from
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
@@ -996,6 +1013,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    if waited >= Duration::from_millis(2) {
+        FIRST_USE_STALLS.fetch_add(1, Ordering::Relaxed);
+    }
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
     if waited >= Duration::from_millis(50) {
         crate::validator::emit_pipeline_stall(&p.key, waited.as_secs_f64() * 1000.0, made_here_flag);
@@ -1335,6 +1355,12 @@ fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
+/// Title pipelines deduplicated when matching an already-known key, and first-use waits.
+static DEDUPLICATED: AtomicU64 = AtomicU64::new(0);
+static FIRST_USE_STALLS: AtomicU64 = AtomicU64::new(0);
+static REQUIRED_QUEUED: AtomicU64 = AtomicU64::new(0);
+static SPECULATIVE_QUEUED: AtomicU64 = AtomicU64::new(0);
+
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
@@ -1343,7 +1369,14 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    let map = shared.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&p.key) {
+        DEDUPLICATED.fetch_add(1, Ordering::Relaxed);
+        return existing.clone();
+    }
+    let arc = Arc::new(p);
+    map.insert(arc.key.clone(), arc.clone());
+    arc
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1464,34 +1497,41 @@ fn listed() {
                 .collect()
         };
         let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
-        for listed in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| containers.get_mut(hash).map(|stored| stored.resolve(stage)))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                continue;
-            };
-            let graphics = listed.graphics();
-            let variant = !target_sets.is_empty()
-                && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-            let p = shared(Pending::new(shaders, graphics));
-            if drawn_keys.contains(p.key()) {
-                p.mark_preload_drawn();
-                drawn_marked += 1;
-            }
-            queue(&p);
-            queued += 1;
-            if variant {
-                let q = shared(Pending::quad_of(&p));
-                if drawn_keys.contains(q.key()) {
-                    q.mark_preload_drawn();
+        let is_compute_listed = |listed: &super::created::Listed| {
+            listed.shaders.iter().any(|(stage, _)| *stage == "compute")
+        };
+        // Prioritize synchronous compute blockers before decoding graphics streams
+        // so compilation workers begin required compute pipelines immediately.
+        for pass_compute in [true, false] {
+            for listed in list.iter().filter(|l| is_compute_listed(l) == pass_compute) {
+                let shaders: Option<Vec<Arc<Shader>>> = listed
+                    .shaders
+                    .iter()
+                    .map(|(stage, hash)| containers.get_mut(hash).map(|stored| stored.resolve(stage)))
+                    .collect();
+                let Some(shaders) = shaders else {
+                    without_shader += 1;
+                    continue;
+                };
+                let graphics = listed.graphics();
+                let variant = !target_sets.is_empty()
+                    && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+                let p = shared(Pending::new(shaders, graphics));
+                if drawn_keys.contains(p.key()) {
+                    p.mark_preload_drawn();
                     drawn_marked += 1;
                 }
-                queue(&q);
-                variants += 1;
+                queue(&p);
+                queued += 1;
+                if variant {
+                    let q = shared(Pending::quad_of(&p));
+                    if drawn_keys.contains(q.key()) {
+                        q.mark_preload_drawn();
+                        drawn_marked += 1;
+                    }
+                    queue(&q);
+                    variants += 1;
+                }
             }
         }
         tracing::info!(
@@ -1843,6 +1883,17 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        if prev == NOT_QUEUED {
+            if priority == REQUESTED
+                || p.computes()
+                || p.preload_tier() == TIER_DRAWN
+                || p.blocks_render_phase()
+            {
+                REQUIRED_QUEUED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                SPECULATIVE_QUEUED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
@@ -2611,6 +2662,52 @@ fn worker_makes(p: &Pending, asked: Instant, make: impl FnOnce(&Pending)) {
     finished(p);
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MakeStats {
+    pub(crate) created_graphics: u64,
+    pub(crate) created_compute: u64,
+    pub(crate) unique_pipelines: u64,
+    pub(crate) deduplicated: u64,
+    pub(crate) required_queued: u64,
+    pub(crate) speculative_queued: u64,
+    pub(crate) kept_for_draws: u64,
+    pub(crate) kept_preloaded: u64,
+    pub(crate) kept_compute: u64,
+    pub(crate) released_unasked: u64,
+    pub(crate) first_use_stalls: u64,
+    pub(crate) workers_total: u64,
+    pub(crate) workers_busy: u64,
+    pub(crate) workers_waiting_ns: u64,
+    pub(crate) workers_making_ns: u64,
+    pub(crate) translating_ns: u64,
+}
+
+pub(crate) fn stats() -> MakeStats {
+    let unique_pipelines = SHARED
+        .try_lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|m| m.len() as u64))
+        .unwrap_or(0);
+    MakeStats {
+        created_graphics: CREATED[0].load(Ordering::Relaxed),
+        created_compute: CREATED[1].load(Ordering::Relaxed),
+        unique_pipelines,
+        deduplicated: DEDUPLICATED.load(Ordering::Relaxed),
+        required_queued: REQUIRED_QUEUED.load(Ordering::Relaxed),
+        speculative_queued: SPECULATIVE_QUEUED.load(Ordering::Relaxed),
+        kept_for_draws: KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        kept_preloaded: KEPT_PRELOADED.load(Ordering::Relaxed),
+        kept_compute: KEPT_COMPUTE.load(Ordering::Relaxed),
+        released_unasked: RELEASED.load(Ordering::Relaxed),
+        first_use_stalls: FIRST_USE_STALLS.load(Ordering::Relaxed),
+        workers_total: WORKERS.load(Ordering::Relaxed),
+        workers_busy: BUSY.load(Ordering::Relaxed),
+        workers_waiting_ns: WORKER_NS[0].load(Ordering::Relaxed),
+        workers_making_ns: WORKER_NS[1].load(Ordering::Relaxed),
+        translating_ns: super::TRANSLATION_NS[0].load(Ordering::Relaxed),
+    }
+}
+
 /// The workers' time since the start, in ns: waiting for a pipeline to
 /// make, and making them (of which the translations' and the host's are
 /// `TRANSLATION_NS` and the blobs' counts). Read by [`say_drained`].
@@ -3114,5 +3211,17 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn shared_deduplicates_identical_keys_and_increments_counter() {
+        let before_dups = DEDUPLICATED.load(Ordering::Relaxed);
+        let key = format!("dedup_test_key_{}", crate::validator::now_ms());
+        let p1 = Pending::dummy_for_test(&key);
+        let p2 = Pending::dummy_for_test(&key);
+        let a1 = shared(p1);
+        let a2 = shared(p2);
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert_eq!(DEDUPLICATED.load(Ordering::Relaxed), before_dups + 1);
     }
 }

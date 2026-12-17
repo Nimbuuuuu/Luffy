@@ -2189,6 +2189,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             (desc.DedicatedVideoMemory as u64) >> 20,
             &umd_ver,
         );
+        crate::inspector::note_runtime_init();
         let shadow_od = crate::shader_replace::needs_shadow_od(desc.VendorId, on_wine(), name, || {
             selected.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
         });
@@ -15038,6 +15039,13 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            crate::inspector::note_first_frame();
+            if !crate::pipeline::startup_active()
+                && frame_draws > 16
+                && !crate::framewarp::state_flags().0
+            {
+                crate::inspector::note_playable_world();
+            }
             if val_on || insp_on {
                 let startup_active = crate::pipeline::startup_active();
                 let making_now = crate::pipeline::making();

@@ -118,6 +118,7 @@ const st = {
   inspStatus: null as any,
   inspBundle: null as any,
   inspTimer: null as number | null,
+  launcherReadyMs: Math.round(performance.now()),
 }
 
 export function isValidatorActive(): boolean {
@@ -937,7 +938,30 @@ function renderInspector(cfg: Config): string {
             <span class="val-kpi-sub">${esc(s.upscaler)} · RT: ${s.rt_active ? 'Active' : 'Inactive'} · PSOs: ${Number(s.made_pso) + Number(s.loaded_pso)} (${s.making_pso} compiling)</span>
           </div>
         </div>
-      ` : '<div class="empty-state">No live Inspector telemetry yet. Click "Arm Inspector for Play" then launch Play to stream 30s rolling ring buffers, anomalies, and instant bug bundles.</div>'}
+        ${live?.pipeline_summary || live?.startup ? `
+        <div class="val-kpi-grid">
+          <div class="val-kpi">
+            <span class="val-kpi-label">Startup Timing Phases</span>
+            <span class="val-kpi-val">World ${live?.startup?.playable_world_ms ?? '-'} ms</span>
+            <span class="val-kpi-sub">Launcher UI ${st.launcherReadyMs} ms · Init ${live?.startup?.runtime_init_ms ?? '-'} ms · 1st Frame ${live?.startup?.first_frame_ms ?? '-'} ms</span>
+          </div>
+          <div class="val-kpi">
+            <span class="val-kpi-label">Discovered &amp; Deduplicated PSOs</span>
+            <span class="val-kpi-val">${live?.pipeline_summary?.unique_pipelines ?? 0} unique / ${live?.pipeline_summary?.created_total ?? 0}</span>
+            <span class="val-kpi-sub">Deduped ${live?.pipeline_summary?.deduplicated ?? 0} · Req ${live?.pipeline_summary?.required_queued ?? 0} vs Spec ${live?.pipeline_summary?.speculative_queued ?? 0}</span>
+          </div>
+          <div class="val-kpi">
+            <span class="val-kpi-label">Cache Hit &amp; Invalidation</span>
+            <span class="val-kpi-val">${Number(live?.pipeline_summary?.cache_hit_rate_pct ?? 0).toFixed(1)}% hit</span>
+            <span class="val-kpi-sub">Loaded ${live?.pipeline_summary?.cache_loaded ?? 0} + Skip ${live?.pipeline_summary?.manifest_skipped ?? 0} vs Made ${live?.pipeline_summary?.cache_made ?? 0} (${esc(live?.pipeline_summary?.manifest_reason || 'n/a')})</span>
+          </div>
+          <div class="val-kpi">
+            <span class="val-kpi-label">Worker Util &amp; Stalls</span>
+            <span class="val-kpi-val">${Number(live?.pipeline_summary?.worker_utilization_pct ?? 0).toFixed(1)}% util (${live?.pipeline_summary?.workers_busy ?? 0}/${live?.pipeline_summary?.workers_total ?? 0})</span>
+            <span class="val-kpi-sub">First-use stalls: ${live?.pipeline_summary?.first_use_stalls ?? 0} · Refused ${live?.pipeline_summary?.cache_refused ?? 0} · Damaged ${live?.pipeline_summary?.cache_damaged ?? 0}</span>
+          </div>
+        </div>` : ''}
+      ` : `<div class="empty-state">Launcher Ready in <b>${st.launcherReadyMs} ms</b>. No live Inspector telemetry yet — click "Arm Inspector for Play" then launch Play.</div>`}
 
       <div class="val-kpi-grid">
         <section class="card">

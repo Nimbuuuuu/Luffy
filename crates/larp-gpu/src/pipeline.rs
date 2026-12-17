@@ -849,6 +849,89 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Phase 7 aggregated startup, deduplication, cache, and worker utilization telemetry.
+#[derive(Clone, Debug, Default)]
+pub struct Phase7Summary {
+    pub created_graphics: u64,
+    pub created_compute: u64,
+    pub created_total: u64,
+    pub unique_pipelines: u64,
+    pub deduplicated: u64,
+    pub required_queued: u64,
+    pub speculative_queued: u64,
+    pub kept_for_draws: u64,
+    pub kept_preloaded: u64,
+    pub kept_compute: u64,
+    pub released_unasked: u64,
+    pub first_use_stalls: u64,
+    pub cache_made: u64,
+    pub cache_loaded: u64,
+    pub cache_passed_over: u64,
+    pub manifest_skipped: u64,
+    pub manifest_entries: usize,
+    pub manifest_mismatched: u64,
+    pub manifest_reason: &'static str,
+    pub cache_absent: u64,
+    pub cache_damaged: u64,
+    pub cache_refused: u64,
+    pub cache_refused_codes: String,
+    pub cache_hit_rate_pct: f64,
+    pub workers_total: u64,
+    pub workers_busy: u64,
+    pub worker_utilization_pct: f64,
+    pub translating_ms: u64,
+}
+
+pub fn phase7_summary() -> Phase7Summary {
+    let m = make::stats();
+    let b = blobs::snapshot();
+    let (manifest_reason, manifest_entries, manifest_skipped, manifest_mismatched) = manifest::status();
+    let created_total = m.created_graphics + m.created_compute;
+    let cache_hits = b.loaded + manifest_skipped;
+    let cache_total = cache_hits + b.made;
+    let cache_hit_rate_pct = if cache_total > 0 {
+        (cache_hits as f64 * 100.0) / cache_total as f64
+    } else {
+        0.0
+    };
+    let active_ns = m.workers_making_ns + m.workers_waiting_ns;
+    let worker_utilization_pct = if active_ns > 0 {
+        (m.workers_making_ns as f64 * 100.0) / active_ns as f64
+    } else {
+        0.0
+    };
+    Phase7Summary {
+        created_graphics: m.created_graphics,
+        created_compute: m.created_compute,
+        created_total,
+        unique_pipelines: m.unique_pipelines,
+        deduplicated: m.deduplicated,
+        required_queued: m.required_queued,
+        speculative_queued: m.speculative_queued,
+        kept_for_draws: m.kept_for_draws,
+        kept_preloaded: m.kept_preloaded,
+        kept_compute: m.kept_compute,
+        released_unasked: m.released_unasked,
+        first_use_stalls: m.first_use_stalls,
+        cache_made: b.made,
+        cache_loaded: b.loaded,
+        cache_passed_over: b.passed_over,
+        manifest_skipped,
+        manifest_entries,
+        manifest_mismatched,
+        manifest_reason,
+        cache_absent: b.absent,
+        cache_damaged: b.damaged,
+        cache_refused: b.refused_count,
+        cache_refused_codes: b.refused_codes,
+        cache_hit_rate_pct,
+        workers_total: m.workers_total,
+        workers_busy: m.workers_busy,
+        worker_utilization_pct,
+        translating_ms: m.translating_ns / 1_000_000,
+    }
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

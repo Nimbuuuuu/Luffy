@@ -40,6 +40,10 @@ static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(true);
 static AUTO_CAPTURE_ANOMALY: AtomicBool = AtomicBool::new(false);
 static SCREENSHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static SCENE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static START_INSTANT: OnceLock<Instant> = OnceLock::new();
+static RUNTIME_INIT_MS: OnceLock<u64> = OnceLock::new();
+static FIRST_FRAME_MS: OnceLock<u64> = OnceLock::new();
+static PLAYABLE_WORLD_MS: OnceLock<u64> = OnceLock::new();
 
 static WORKER_TX: OnceLock<Option<SyncSender<WorkerMsg>>> = OnceLock::new();
 static RESOLVED_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -620,6 +624,62 @@ pub fn set_build_id(id: &str) {
 pub fn set_effective_settings(json_obj: &str) {
     let Ok(mut g) = store().lock() else { return };
     g.meta.effective_settings_json = json_obj.to_owned();
+}
+
+fn elapsed_since_start_ms() -> u64 {
+    START_INSTANT
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+pub(crate) fn note_runtime_init() {
+    let _ = START_INSTANT.get_or_init(Instant::now);
+    let ms = elapsed_since_start_ms();
+    if RUNTIME_INIT_MS.set(ms).is_ok() && enabled() {
+        emit_event_line(format!(
+            "{{\"ts_ms\":{},\"kind\":\"startup_milestone\",\"milestone\":\"runtime_init\",\"elapsed_ms\":{ms}}}",
+            now_ms()
+        ));
+    }
+}
+
+pub(crate) fn note_first_frame() {
+    if FIRST_FRAME_MS.get().is_some() {
+        return;
+    }
+    let ms = elapsed_since_start_ms();
+    if FIRST_FRAME_MS.set(ms).is_ok() && enabled() {
+        emit_event_line(format!(
+            "{{\"ts_ms\":{},\"kind\":\"startup_milestone\",\"milestone\":\"first_frame\",\"elapsed_ms\":{ms}}}",
+            now_ms()
+        ));
+    }
+}
+
+pub(crate) fn note_playable_world() {
+    if PLAYABLE_WORLD_MS.get().is_some() {
+        return;
+    }
+    let ms = elapsed_since_start_ms();
+    if PLAYABLE_WORLD_MS.set(ms).is_ok() && enabled() {
+        let p7 = crate::pipeline::phase7_summary();
+        emit_event_line(format!(
+            "{{\"ts_ms\":{},\"kind\":\"startup_milestone\",\"milestone\":\"playable_world\",\"elapsed_ms\":{ms},\"runtime_init_ms\":{},\"first_frame_ms\":{},\"created_total\":{},\"unique_pipelines\":{},\"deduplicated\":{},\"required_queued\":{},\"speculative_queued\":{},\"cache_hit_rate_pct\":{:.2},\"worker_utilization_pct\":{:.2},\"first_use_stalls\":{},\"manifest_reason\":\"{}\"}}",
+            now_ms(),
+            RUNTIME_INIT_MS.get().copied().unwrap_or(0),
+            FIRST_FRAME_MS.get().copied().unwrap_or(0),
+            p7.created_total,
+            p7.unique_pipelines,
+            p7.deduplicated,
+            p7.required_queued,
+            p7.speculative_queued,
+            p7.cache_hit_rate_pct,
+            p7.worker_utilization_pct,
+            p7.first_use_stalls,
+            p7.manifest_reason,
+        ));
+    }
 }
 
 pub fn hotkey_config() -> HotkeyConfig {
@@ -1340,11 +1400,15 @@ fn build_live_status_json(g: &InspectorStore, sample: Option<&TelemetrySample>, 
         .last_bundle_dir
         .as_ref()
         .map_or_else(|| "null".to_owned(), |p| format!("\"{}\"", json_escape(&p.display().to_string())));
+    let p7 = crate::pipeline::phase7_summary();
+    let opt_ms = |o: Option<&u64>| o.map_or_else(|| "null".to_owned(), u64::to_string);
 
     format!(
         "{{\"ts_ms\":{},\"pid\":{},\"recording_active\":{},\"anomaly_probe_active\":{},\"auto_capture\":{},\
          \"inspector_dir\":\"{}\",\"scene_marker\":\"{}\",\"ring_samples\":{},\"ring_inputs\":{},\
          \"last_bundle\":{},\"build_id\":\"{}\",\"gpu\":{{\"name\":\"{}\",\"vram_mb\":{},\"driver\":\"{}\"}},\
+         \"startup\":{{\"runtime_init_ms\":{},\"first_frame_ms\":{},\"playable_world_ms\":{}}},\
+         \"pipeline_summary\":{{\"created_total\":{},\"unique_pipelines\":{},\"deduplicated\":{},\"required_queued\":{},\"speculative_queued\":{},\"cache_made\":{},\"cache_loaded\":{},\"manifest_skipped\":{},\"manifest_reason\":\"{}\",\"cache_absent\":{},\"cache_damaged\":{},\"cache_refused\":{},\"cache_hit_rate_pct\":{:.2},\"first_use_stalls\":{},\"workers_total\":{},\"workers_busy\":{},\"worker_utilization_pct\":{:.1}}},\
          \"hotkeys\":{{\"bug_capture\":\"{}\",\"toggle_recording\":\"{}\",\"mark_scene\":\"{}\",\"export_bundle\":\"{}\"}},\
          \"sample\":{},\"gpu_passes\":{},\"recent_anomalies\":[{}]}}",
         now_ms(),
@@ -1361,6 +1425,26 @@ fn build_live_status_json(g: &InspectorStore, sample: Option<&TelemetrySample>, 
         json_escape(&g.meta.adapter_name),
         g.meta.dedicated_vram_mb,
         json_escape(&g.meta.driver_version),
+        opt_ms(RUNTIME_INIT_MS.get()),
+        opt_ms(FIRST_FRAME_MS.get()),
+        opt_ms(PLAYABLE_WORLD_MS.get()),
+        p7.created_total,
+        p7.unique_pipelines,
+        p7.deduplicated,
+        p7.required_queued,
+        p7.speculative_queued,
+        p7.cache_made,
+        p7.cache_loaded,
+        p7.manifest_skipped,
+        json_escape(p7.manifest_reason),
+        p7.cache_absent,
+        p7.cache_damaged,
+        p7.cache_refused,
+        p7.cache_hit_rate_pct,
+        p7.first_use_stalls,
+        p7.workers_total,
+        p7.workers_busy,
+        p7.worker_utilization_pct,
         json_escape(&g.hotkeys.bug_capture.format_label()),
         json_escape(&g.hotkeys.toggle_recording.format_label()),
         json_escape(&g.hotkeys.mark_scene.format_label()),
@@ -1432,6 +1516,11 @@ fn execute_ipc_command(txt: &str) {
         "set_hotkeys" => {
             if let Ok(mut g) = store().lock() {
                 apply_hotkeys_json(&mut g.hotkeys, txt);
+                if let Some(spec) = kv.get("spec").or_else(|| kv.get("reason"))
+                    && !spec.is_empty()
+                {
+                    g.hotkeys.apply_spec(spec);
+                }
             }
         }
         _ => {}

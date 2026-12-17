@@ -1198,6 +1198,38 @@ fn say(at: &str) {
     );
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BlobSnapshot {
+    pub(crate) made: u64,
+    pub(crate) loaded: u64,
+    pub(crate) passed_over: u64,
+    pub(crate) absent: u64,
+    pub(crate) damaged: u64,
+    pub(crate) refused_count: u64,
+    pub(crate) refused_codes: String,
+}
+
+pub(crate) fn snapshot() -> BlobSnapshot {
+    let (refused_count, refused_codes) = {
+        let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        let n: u64 = refused.values().sum();
+        let codes: Vec<String> = refused
+            .iter()
+            .map(|(code, c)| format!("{c}x{:#x}", *code as u32))
+            .collect();
+        (n, codes.join(","))
+    };
+    BlobSnapshot {
+        made: MADE.load(Relaxed),
+        loaded: LOADED.load(Relaxed),
+        passed_over: PASSED_OVER.load(Relaxed),
+        absent: COUNTS.absent.load(Relaxed),
+        damaged: COUNTS.damaged.load(Relaxed),
+        refused_count,
+        refused_codes,
+    }
+}
+
 /// The diagnostics report's line (`copystat`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {

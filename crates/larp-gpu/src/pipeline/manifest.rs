@@ -150,7 +150,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LATEWARP_PATH",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+const RUNTIME_ONLY_PREFIXES: [&str; 5] = [
+    "LARP_PRELOAD_",
+    "LARP_LOG_",
+    "LARP_FRAME_WARP",
+    "LARP_INSPECTOR",
+    "LARP_VALIDATOR",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,8 +237,20 @@ struct State {
 }
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
+static MANIFEST_REASON: OnceLock<&'static str> = OnceLock::new();
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
+
+pub(crate) fn status() -> (&'static str, usize, u64, u64) {
+    let reason = *MANIFEST_REASON.get().unwrap_or(&"unloaded");
+    let entries = MANIFEST.get().map_or(0, |m| state(m).entries.len());
+    (
+        reason,
+        entries,
+        SKIPPED.load(Ordering::Relaxed),
+        MISMATCHED.load(Ordering::Relaxed),
+    )
+}
 
 fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -247,27 +265,33 @@ pub(crate) fn load() {
     }
     let mode = parse_mode(std::env::var_os("LARP_WARM_MANIFEST").as_deref());
     if mode == Mode::Off {
+        let _ = MANIFEST_REASON.set("disabled_by_env");
         tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
         return;
     }
     let Some(dir) = super::blobs::entries_dir() else {
+        let _ = MANIFEST_REASON.set("no_cache_dir");
         tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let Some(identity) = identity_now(dir) else {
+        let _ = MANIFEST_REASON.set("identity_unavailable");
+        return;
+    };
     let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
+    let (entries, found, reason_code) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            Some(entries) => (entries, "this build's", "ok"),
+            None => (Entries::new(), "another build's, replaced at the next save", "identity_mismatch"),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none", "missing"),
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
+            (Entries::new(), "unreadable", "unreadable")
         }
     };
+    let _ = MANIFEST_REASON.set(reason_code);
     let count = entries.len();
     let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
@@ -718,6 +742,7 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_INSPECTOR", "LARP_INSPECTOR_DIR", "LARP_VALIDATOR_LOG", "LARP_VALIDATOR_GPU_PASSES",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
