@@ -457,10 +457,9 @@ static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 fn early_priority() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        // Opt in until matched captures demonstrate a benefit on real workloads.
-        matches!(
+        !matches!(
             std::env::var("LARP_THIN_EARLY_PRIORITY").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "true")
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
         )
     })
 }

@@ -23,6 +23,7 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
+pub(crate) mod background_threads;
 mod cardwait;
 mod sweepfree;
 pub(crate) mod sendprep;
@@ -783,6 +784,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
+    background_threads::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
@@ -2423,6 +2425,9 @@ pub(crate) struct HostList {
     /// `self.named` and hashing into `FastMap`.
     used_lately_copy: [std::sync::atomic::AtomicUsize; USED_LATELY],
     used_lately_wanted: [std::sync::atomic::AtomicU32; USED_LATELY],
+    /// Pipes already recorded on this list (direct-mapped lock-free cache of
+    /// `Arc::as_ptr(name)` so repeated binds skip `self.pipelines.lock()`).
+    pipelines_lately: [std::sync::atomic::AtomicUsize; 64],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -7710,6 +7715,7 @@ impl Host {
                 held_lately: Default::default(),
                 used_lately_copy: Default::default(),
                 used_lately_wanted: Default::default(),
+                pipelines_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; 64],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -11302,7 +11308,9 @@ impl Host {
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-        self.pieces_send(this_submission);
+        if crate::pieces::pending() {
+            self.pieces_send(this_submission);
+        }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -12339,6 +12347,9 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         if dirty & DIRTY_PIPELINES != 0 {
             self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for p in &self.pipelines_lately {
+                p.store(0, Ordering::Relaxed);
+            }
         }
         if dirty & DIRTY_CARD_READS != 0 {
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12925,6 +12936,12 @@ impl HostList {
     /// Notes a pipeline the list binds (zero-alloc `Arc<str>` push; callers
     /// deduplicate per list via `State::noted_pipelines`).
     pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
+        let ptr = std::sync::Arc::as_ptr(name) as *const () as usize;
+        let slot = &self.pipelines_lately[ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - 6)];
+        if slot.load(Ordering::Relaxed) == ptr {
+            return;
+        }
+        slot.store(ptr, Ordering::Relaxed);
         self.mark_dirty(DIRTY_PIPELINES);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::clone(name));
     }

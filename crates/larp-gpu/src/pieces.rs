@@ -798,6 +798,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
+    PENDING_COPIES.store(true, std::sync::atomic::Ordering::Release);
+}
+
+static PENDING_COPIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn pending() -> bool {
+    PENDING_COPIES.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -830,9 +837,13 @@ fn release_room(len: u64) {
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
+    let Some(s) = g.as_mut() else {
+        PENDING_COPIES.store(false, std::sync::atomic::Ordering::Release);
+        return Vec::new();
+    };
     s.settle();
     let copies = std::mem::take(&mut s.copies);
+    PENDING_COPIES.store(false, std::sync::atomic::Ordering::Release);
     let had = s.bytes;
     s.bytes = 0;
     drop(g);

@@ -1801,6 +1801,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     end_startup();
                     sync_driver_compiler_priority(false);
+                    crate::host::background_threads::set_bulk(false);
                     tracing::info!(
                         made,
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -1994,14 +1995,26 @@ impl Queue {
     // Called under QUEUE immediately before claiming work, including
     // after a wakeup. No sleeping or driver work while holding this lock.
     fn pause_for_memory(&mut self, worker: usize, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
-        if worker == 0 || (self.requested.is_empty() && self.compute_queued.is_empty()
-            && self.preload_drawn.is_empty() && self.preload_shadows.is_empty()
-            && self.preload_other.is_empty() && self.queued.is_empty())
+        if worker == 0
+            || !self.requested.is_empty()
+            || (self.compute_queued.is_empty()
+                && self.preload_drawn.is_empty()
+                && self.preload_shadows.is_empty()
+                && self.preload_other.is_empty()
+                && self.queued.is_empty())
         {
             return false;
         }
         let available = sample();
-        let next = self.bulk_limit.update(available.map(|(commit, phys)| commit.min(phys)));
+        let next = self.bulk_limit.update(available.map(|(commit, phys)| {
+            // Do not let standby/DXCache file mappings drag `avail_phys` below 1 GiB into
+            // Critical (1-worker) starvation when virtual commit still has >= 2 GiB headroom.
+            if commit >= COMMIT_LOW_BYTES && phys >= (900 << 20) && phys < CRITICAL_BYTES {
+                CRITICAL_BYTES
+            } else {
+                commit.min(phys)
+            }
+        }));
         if next != self.bulk_limit {
             self.bulk_limit = next;
             if let Some((commit, phys)) = available
@@ -2047,7 +2060,6 @@ impl Queue {
             self.compute_queued.push_back(p.clone());
         } else {
             match p.preload_tier() {
-                TIER_DRAWN if !p.blocks_render_phase() && selective_render_wait() => self.queued.push_back(p.clone()),
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
                 TIER_NO_DEPTH_OTHER => self.preload_other.push_back(p.clone()),
@@ -2558,6 +2570,7 @@ pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) 
         let _ = SetThreadPriority(GetCurrentThread(), prio);
     }
     crate::host::background_thread(!bulk);
+    crate::host::background_threads::set_bulk(bulk);
 }
 
 /// Opt-in driver shader compiler thread throttling (`LARP_THROTTLE_NV_COMPILER=1`).
