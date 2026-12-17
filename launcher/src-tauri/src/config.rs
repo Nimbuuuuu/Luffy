@@ -113,6 +113,44 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    // Ultrawide & viewport overrides
+    pub uw_fov: Option<f32>,
+    pub uw_hud_scale: Option<f32>,
+    pub uw_borderless: String,
+    pub uw_loading_art: String,
+    // HDR display tuning
+    pub hdr_paper_white: Option<u16>,
+    pub hdr_max_nits: Option<u16>,
+    // CPU, pipeline & submission tuning
+    pub pipeline_workers: Option<u8>,
+    pub in_world_pipeline_workers: Option<u8>,
+    pub cpu_cores: String,
+    pub bg_ecores: String,
+    pub driver_bg_threads: String,
+    pub driver_cache_trim: String,
+    pub defer_lists: String,
+    pub thin_threads: Option<u8>,
+    pub submit_ahead: String,
+    // Ray tracing & shader execution
+    pub rt_fast_trace: String,
+    pub rt_minimize: String,
+    pub rt_positions_mb: Option<u16>,
+    pub f16_native: String,
+    pub wide_tiles: String,
+    // Audio & input tuning
+    pub audio_async: String,
+    pub audio_priority: String,
+    pub audio_buffer_ms: Option<u16>,
+    pub ds_touchpad: String,
+    pub ds_trigger_rumble: String,
+    pub haptics_gain_db: Option<i8>,
+    pub mouse_raw_thread: String,
+    pub hide_pad_cursor: bool,
+    // Diagnostics & runtime HUD
+    pub log_level: String,
+    pub hitch_threshold_ms: Option<u16>,
+    pub inspector_hud: bool,
+    pub inspector_anomalies: bool,
 }
 
 impl Default for LaunchOptions {
@@ -152,15 +190,62 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            uw_fov: None,
+            uw_hud_scale: None,
+            uw_borderless: DEFAULT.into(),
+            uw_loading_art: DEFAULT.into(),
+            hdr_paper_white: None,
+            hdr_max_nits: None,
+            pipeline_workers: None,
+            in_world_pipeline_workers: None,
+            cpu_cores: DEFAULT.into(),
+            bg_ecores: DEFAULT.into(),
+            driver_bg_threads: DEFAULT.into(),
+            driver_cache_trim: DEFAULT.into(),
+            defer_lists: DEFAULT.into(),
+            thin_threads: None,
+            submit_ahead: DEFAULT.into(),
+            rt_fast_trace: DEFAULT.into(),
+            rt_minimize: DEFAULT.into(),
+            rt_positions_mb: None,
+            f16_native: DEFAULT.into(),
+            wide_tiles: DEFAULT.into(),
+            audio_async: DEFAULT.into(),
+            audio_priority: DEFAULT.into(),
+            audio_buffer_ms: None,
+            ds_touchpad: DEFAULT.into(),
+            ds_trigger_rumble: DEFAULT.into(),
+            haptics_gain_db: None,
+            mouse_raw_thread: DEFAULT.into(),
+            hide_pad_cursor: false,
+            log_level: "info".into(),
+            hitch_threshold_ms: None,
+            inspector_hud: false,
+            inspector_anomalies: false,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Theme {
     pub preset: String,
     pub colors: settings::Values,
+    pub brand_title: String,
+    pub brand_subtitle: String,
+    pub hero_title: String,
+    pub logo_mode: String,
+    pub custom_logo_path: String,
+    pub logo_size: u8,
+    pub logo_shape: String,
+    pub hero_image_mode: String,
+    pub custom_hero_path: String,
+    pub hero_height: String,
+    pub hero_dim: u8,
+    pub corner_style: String,
+    pub density: String,
+    pub rail_width: u16,
+    pub sidebar_glow: bool,
 }
 
 impl Default for Theme {
@@ -168,6 +253,21 @@ impl Default for Theme {
         Self {
             preset: "ember".into(),
             colors: Default::default(),
+            brand_title: "Luffy".into(),
+            brand_subtitle: "by Nimbu".into(),
+            hero_title: "Luffy".into(),
+            logo_mode: "default".into(),
+            custom_logo_path: String::new(),
+            logo_size: 34,
+            logo_shape: "rounded".into(),
+            hero_image_mode: "default".into(),
+            custom_hero_path: String::new(),
+            hero_height: "normal".into(),
+            hero_dim: 55,
+            corner_style: "soft".into(),
+            density: "normal".into(),
+            rail_width: 204,
+            sidebar_glow: true,
         }
     }
 }
@@ -438,6 +538,175 @@ impl Config {
                 "Invalid theme color {key}"
             );
         }
+        ensure!(
+            self.theme.brand_title.chars().count() <= 48,
+            "Brand title must be 48 characters or fewer"
+        );
+        ensure!(
+            self.theme.brand_subtitle.chars().count() <= 48,
+            "Brand subtitle must be 48 characters or fewer"
+        );
+        ensure!(
+            self.theme.hero_title.chars().count() <= 64,
+            "Hero title must be 64 characters or fewer"
+        );
+        ensure!(
+            matches!(self.theme.logo_mode.as_str(), "default" | "monogram" | "custom" | "hidden"),
+            "Choose a supported logo mode"
+        );
+        ensure!(
+            (20..=56).contains(&self.theme.logo_size),
+            "Logo size must be between 20 and 56 pixels"
+        );
+        ensure!(
+            matches!(self.theme.logo_shape.as_str(), "rounded" | "circle" | "square"),
+            "Choose a supported logo shape"
+        );
+        ensure!(
+            matches!(self.theme.hero_image_mode.as_str(), "default" | "custom" | "gradient"),
+            "Choose a supported hero image mode"
+        );
+        ensure!(
+            matches!(self.theme.hero_height.as_str(), "compact" | "normal" | "tall" | "hidden"),
+            "Choose a supported hero banner height"
+        );
+        ensure!(
+            self.theme.hero_dim <= 90,
+            "Hero vignette opacity must be between 0 and 90%"
+        );
+        ensure!(
+            matches!(self.theme.corner_style.as_str(), "sharp" | "soft" | "round"),
+            "Choose a supported corner style"
+        );
+        ensure!(
+            matches!(self.theme.density.as_str(), "compact" | "normal" | "spacious"),
+            "Choose a supported UI density"
+        );
+        ensure!(
+            (176..=268).contains(&self.theme.rail_width),
+            "Sidebar width must be between 176 and 268 pixels"
+        );
+        ensure!(
+            self.theme.custom_logo_path.chars().count() <= 512
+                && self.theme.custom_hero_path.chars().count() <= 512,
+            "Custom image path is too long"
+        );
+        ensure!(
+            options.uw_fov.is_none_or(|v| v.is_finite() && (0.5..=2.0).contains(&v)),
+            "FOV multiplier must be between 0.5 and 2.0"
+        );
+        ensure!(
+            options.uw_hud_scale.is_none_or(|v| v.is_finite() && (0.8..=2.0).contains(&v)),
+            "HUD scale must be between 0.8 and 2.0"
+        );
+        ensure!(
+            matches!(options.uw_borderless.as_str(), "default" | "off" | "fit" | "stretch"),
+            "Choose a supported ultrawide borderless mode"
+        );
+        ensure!(
+            matches!(options.uw_loading_art.as_str(), "default" | "fit" | "fill"),
+            "Choose a supported loading screen framing mode"
+        );
+        ensure!(
+            options.hdr_paper_white.is_none_or(|v| (80..=500).contains(&v)),
+            "HDR paper white must be between 80 and 500 nits"
+        );
+        ensure!(
+            options.hdr_max_nits.is_none_or(|v| (200..=10000).contains(&v)),
+            "HDR peak luminance must be between 200 and 10000 nits"
+        );
+        ensure!(
+            options.pipeline_workers.is_none_or(|v| (1..=64).contains(&v)),
+            "Shader preparation workers must be between 1 and 64"
+        );
+        ensure!(
+            options.in_world_pipeline_workers.is_none_or(|v| (1..=32).contains(&v)),
+            "In-world pipeline workers must be between 1 and 32"
+        );
+        ensure!(
+            matches!(options.cpu_cores.as_str(), "default" | "fast" | "title" | "free"),
+            "Choose a supported CPU core affinity mode"
+        );
+        ensure!(
+            matches!(options.bg_ecores.as_str(), "default" | "1" | "0"),
+            "Choose a supported E-core offload mode"
+        );
+        ensure!(
+            matches!(options.driver_bg_threads.as_str(), "default" | "low" | "off"),
+            "Choose a supported NVIDIA driver background thread policy"
+        );
+        ensure!(
+            matches!(options.driver_cache_trim.as_str(), "default" | "1" | "report" | "0"),
+            "Choose a supported NVIDIA cache trim mode"
+        );
+        ensure!(
+            matches!(options.defer_lists.as_str(), "default" | "1" | "auto" | "0"),
+            "Choose a supported deferred command list mode"
+        );
+        ensure!(
+            options.thin_threads.is_none_or(|v| (1..=32).contains(&v)),
+            "Deferred list translator threads must be between 1 and 32"
+        );
+        ensure!(
+            matches!(options.submit_ahead.as_str(), "default" | "1" | "0"),
+            "Choose a supported submit-ahead mode"
+        );
+        ensure!(
+            matches!(options.rt_fast_trace.as_str(), "default" | "tlas" | "all" | "0"),
+            "Choose a supported RT BVH build priority"
+        );
+        ensure!(
+            matches!(options.rt_minimize.as_str(), "default" | "auto" | "on" | "off"),
+            "Choose a supported RT memory compaction mode"
+        );
+        ensure!(
+            options.rt_positions_mb.is_none_or(|v| (64..=4095).contains(&v)),
+            "RT vertex positions pool must be between 64 and 4095 MB"
+        );
+        ensure!(
+            matches!(options.f16_native.as_str(), "default" | "1" | "0"),
+            "Choose a supported FP16 translation mode"
+        );
+        ensure!(
+            matches!(options.wide_tiles.as_str(), "default" | "1" | "0"),
+            "Choose a supported wave tiling mode"
+        );
+        ensure!(
+            matches!(options.audio_async.as_str(), "default" | "1" | "0"),
+            "Choose a supported async audio DSP mode"
+        );
+        ensure!(
+            matches!(options.audio_priority.as_str(), "default" | "1" | "0"),
+            "Choose a supported audio priority mode"
+        );
+        ensure!(
+            options.audio_buffer_ms.is_none_or(|v| (60..=500).contains(&v)),
+            "Audio lead buffer must be between 60 and 500 ms"
+        );
+        ensure!(
+            matches!(options.ds_touchpad.as_str(), "default" | "full" | "map" | "split" | "off"),
+            "Choose a supported DualSense touchpad mode"
+        );
+        ensure!(
+            matches!(options.ds_trigger_rumble.as_str(), "default" | "off" | "wall"),
+            "Choose a supported adaptive trigger feel mode"
+        );
+        ensure!(
+            options.haptics_gain_db.is_none_or(|v| (-24..=24).contains(&v)),
+            "DualSense haptics gain must be between -24 and +24 dB"
+        );
+        ensure!(
+            matches!(options.mouse_raw_thread.as_str(), "default" | "1" | "0"),
+            "Choose a supported raw mouse thread mode"
+        );
+        ensure!(
+            matches!(options.log_level.as_str(), "info" | "debug" | "warn"),
+            "Choose a supported runtime log level"
+        );
+        ensure!(
+            options.hitch_threshold_ms.is_none_or(|v| v <= 2000),
+            "Hitch diagnostic threshold must be 2000 ms or less"
+        );
         Ok(())
     }
 }
@@ -723,7 +992,19 @@ mod tests {
         let mut config = Config::initial(dir.path());
         config.launch.resolution = "2560x1440".into();
         config.launch.card_budget = Some(6144);
+        config.launch.uw_fov = Some(1.15);
+        config.launch.pipeline_workers = Some(8);
+        config.launch.cpu_cores = "fast".into();
+        config.launch.rt_minimize = "on".into();
+        config.launch.audio_buffer_ms = Some(90);
+        config.launch.haptics_gain_db = Some(-6);
+        config.launch.inspector_hud = true;
         config.theme.preset = "paper".into();
+        config.theme.brand_title = "CustomBrand".into();
+        config.theme.hero_title = "Custom Hero".into();
+        config.theme.logo_mode = "monogram".into();
+        config.theme.corner_style = "round".into();
+        config.theme.rail_width = 230;
         config
             .theme
             .colors
