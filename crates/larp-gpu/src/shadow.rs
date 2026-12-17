@@ -328,11 +328,12 @@ fn combined_copies_cap() -> Option<u64> {
 }
 
 #[inline]
-fn within_combined_copies_cap(size: u64) -> bool {
+pub(crate) fn within_combined_copies_cap(size: u64) -> bool {
     let Some(cap) = combined_copies_cap() else {
         return true;
     };
-    CARD_BYTES[0].load(Ordering::Relaxed)
+    crate::hostmem::pool_card_bytes(crate::hostmem::Pool::Copies)
+        .max(CARD_BYTES[0].load(Ordering::Relaxed))
         .saturating_add(MAPPED[0].load(Ordering::Relaxed))
         .saturating_add(size)
         <= cap
@@ -2194,7 +2195,8 @@ pub(crate) fn demote_cold_cards(frame: u64) -> u64 {
         return 0;
     };
     let card_cap = card_most_for(Some(figures), card_copies_override());
-    let card_bytes = CARD_BYTES[0].load(Ordering::Relaxed);
+    let card_bytes = crate::hostmem::pool_card_bytes(crate::hostmem::Pool::Copies)
+        .max(CARD_BYTES[0].load(Ordering::Relaxed));
     let (eff_bytes, eff_cap) = match combined_copies_cap() {
         Some(combined) => {
             let total = card_bytes.saturating_add(MAPPED[0].load(Ordering::Relaxed));

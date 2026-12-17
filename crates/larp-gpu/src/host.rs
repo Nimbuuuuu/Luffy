@@ -9196,7 +9196,11 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                let bytes = crate::shadow::card_hash_bytes(size);
+                if !crate::cardmem::may_place(bytes) || !crate::shadow::within_combined_copies_cap(bytes) {
+                    return None;
+                }
+                let before = self.uav_buffer(Pool::Copies, bytes)?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {

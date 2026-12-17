@@ -30,7 +30,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,7 @@ use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
 mod prebind;
+pub(in crate::pipeline) mod recent;
 mod residency;
 
 pub(crate) use residency::HostLease;
@@ -303,6 +304,12 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Win32 thread ID of the worker currently building this pipeline (0 when idle).
+    maker: AtomicU32,
+    /// Number of title threads currently blocked waiting on this pipeline.
+    waiters: AtomicU32,
+    /// Highest requested thread priority among active waiters (`i32::MIN` when none).
+    raised: AtomicI32,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -348,6 +355,9 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
+            maker: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            raised: AtomicI32::new(i32::MIN),
         }
     }
 
@@ -366,6 +376,9 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
+            maker: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            raised: AtomicI32::new(i32::MIN),
         }
     }
 
@@ -386,6 +399,9 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
+            maker: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            raised: AtomicI32::new(i32::MIN),
         }
     }
 
@@ -852,6 +868,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostLease<'_>> {
         {
             if !p.computes() {
                 super::created::note_drawn(&p.key);
+                if p.base.is_none() {
+                    recent::note(&p.key);
+                }
             }
             if let Some(base) = &p.base {
                 // The next start makes the variant with its pipeline ([`listed`]).
@@ -1054,6 +1073,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else if !p.finished() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let _waiting = boost::Waiting::begin(p);
         let _waiter = DoneWaiter::enter();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1110,9 +1130,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         e.longest = e.longest.max(waited);
         if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
             e.ended = Some(Instant::now());
+            LAST_WAIT_ENDED_NS.store(wait_clock_ns(), Ordering::Relaxed);
         }
-    } else {
-        IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+    } else if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
+        LAST_WAIT_ENDED_NS.store(wait_clock_ns(), Ordering::Relaxed);
     }
 }
 
@@ -1397,6 +1418,7 @@ fn until_made(p: &Pending, left: Duration) {
         return;
     }
     let started = Instant::now();
+    let _waiting = boost::Waiting::begin(p);
     let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1406,6 +1428,9 @@ fn until_made(p: &Pending, left: Duration) {
             break;
         }
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    if !bulk_building() {
+        LAST_WAIT_ENDED_NS.store(wait_clock_ns(), Ordering::Relaxed);
     }
 }
 
@@ -1473,7 +1498,11 @@ fn lazy_pipelines() -> bool {
 /// Mark it *before* either path can warm and discard a previously used PSO.
 fn prior_draws() -> &'static HashSet<String> {
     static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
-    DRAWN.get_or_init(super::created::drawn)
+    DRAWN.get_or_init(|| {
+        let mut keys = super::created::drawn();
+        keys.extend(recent::earlier().iter().cloned());
+        keys
+    })
 }
 
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
@@ -1555,39 +1584,56 @@ fn listed() {
         let is_compute_listed = |listed: &super::created::Listed| {
             listed.shaders.iter().any(|(stage, _)| *stage == "compute")
         };
-        // Prioritize synchronous compute blockers before decoding graphics streams
-        // so compilation workers begin required compute pipelines immediately.
-        for pass_compute in [true, false] {
-            for listed in list.iter().filter(|l| is_compute_listed(l) == pass_compute) {
-                let shaders: Option<Vec<Arc<Shader>>> = listed
-                    .shaders
-                    .iter()
-                    .map(|(stage, hash)| containers.get_mut(hash).map(|stored| stored.resolve(stage)))
-                    .collect();
-                let Some(shaders) = shaders else {
-                    without_shader += 1;
-                    continue;
-                };
-                let graphics = listed.graphics();
-                let variant = !target_sets.is_empty()
-                    && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-                let p = shared(Pending::new(shaders, graphics));
-                if drawn_keys.contains(p.key()) {
-                    p.mark_preload_drawn();
+        let mut graphics_order: Vec<usize> = (0..list.len())
+            .filter(|&i| !is_compute_listed(&list[i]))
+            .collect();
+        if recent::enabled() {
+            let led = recent::reorder_by(&mut graphics_order, |&i| list[i].key(), recent::earlier());
+            if led > 0 {
+                tracing::info!(
+                    led,
+                    recent = recent::earlier().len(),
+                    "pipelines: ordered recently drawn gameplay PSOs first at startup (drawn-recent.txt)"
+                );
+            }
+        }
+        let mut enqueue = |listed: &super::created::Listed| {
+            let shaders: Option<Vec<Arc<Shader>>> = listed
+                .shaders
+                .iter()
+                .map(|(stage, hash)| containers.get_mut(hash).map(|stored| stored.resolve(stage)))
+                .collect();
+            let Some(shaders) = shaders else {
+                without_shader += 1;
+                return;
+            };
+            let graphics = listed.graphics();
+            let variant = !target_sets.is_empty()
+                && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            let p = shared(Pending::new(shaders, graphics));
+            if drawn_keys.contains(p.key()) {
+                p.mark_preload_drawn();
+                drawn_marked += 1;
+            }
+            queue(&p);
+            queued += 1;
+            if variant {
+                let q = shared(Pending::quad_of(&p));
+                if drawn_keys.contains(q.key()) {
+                    q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
-                queue(&p);
-                queued += 1;
-                if variant {
-                    let q = shared(Pending::quad_of(&p));
-                    if drawn_keys.contains(q.key()) {
-                        q.mark_preload_drawn();
-                        drawn_marked += 1;
-                    }
-                    queue(&q);
-                    variants += 1;
-                }
+                queue(&q);
+                variants += 1;
             }
+        };
+        // Prioritize synchronous compute blockers before decoding graphics streams
+        // so compilation workers begin required compute pipelines immediately.
+        for listed in list.iter().filter(|l| is_compute_listed(l)) {
+            enqueue(listed);
+        }
+        for idx in graphics_order {
+            enqueue(&list[idx]);
         }
         tracing::info!(
             listed = list.len(),
@@ -2170,14 +2216,15 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-/// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// How many pipeline workers may run background preloads concurrently during
+/// active gameplay (`!bulk_building()`): defaults to `1` so driver shader
+/// compiles do not starve title render/audio threads, overrideable via
+/// `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = 1;
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -2186,6 +2233,26 @@ fn in_world_worker_cap() -> usize {
         tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
         cap
     })
+}
+
+/// Nanoseconds elapsed since first wait-clock query, used to debounce background
+/// PSO compilation for 150 ms after a render thread finishes waiting.
+static LAST_WAIT_ENDED_NS: AtomicU64 = AtomicU64::new(0);
+
+fn wait_clock_ns() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn pause_background_for_wait(bulk: bool) -> bool {
+    if bulk {
+        return false;
+    }
+    if IN_WAIT.load(Ordering::Relaxed) > 0 {
+        return true;
+    }
+    let last = LAST_WAIT_ENDED_NS.load(Ordering::Relaxed);
+    last != 0 && wait_clock_ns().saturating_sub(last) < 150_000_000
 }
 
 fn in_world_requested_cap() -> usize {
@@ -2222,7 +2289,9 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
                 .unwrap_or_else(|e| e.into_inner()).0;
             continue;
         }
+        let paused_bg = pause_background_for_wait(bulk);
         let popped = match work {
+            Work::Any if paused_bg => queue.pop_requested(worker),
             Work::Any => queue.pop(worker),
             Work::Requested => queue.pop_requested(worker),
             Work::Parked => {
@@ -2232,6 +2301,15 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
         };
         if let Some(p) = popped {
             return Some(p);
+        }
+        if paused_bg && matches!(work, Work::Any) {
+            queue.done(worker);
+            queue = work
+                .signal()
+                .wait_timeout(queue, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            continue;
         }
         queue = work.signal().wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -2753,14 +2831,143 @@ fn workers() -> bool {
 /// panics, so that the worker goes on to the next one with nothing left
 /// counted as busy or waiting ([`Pending::make_with`]).
 fn worker_makes(p: &Pending, asked: Instant, make: impl FnOnce(&Pending)) {
+    struct MakerGuard<'a>(&'a Pending, i32);
+    impl Drop for MakerGuard<'_> {
+        fn drop(&mut self) {
+            boost::worker_leaves(self.0, self.1);
+        }
+    }
     let began = Instant::now();
     BUSY.fetch_add(1, Ordering::Relaxed);
+    let restore = boost::worker_takes(p);
+    let _boost = MakerGuard(p, restore);
     p.make_with(make);
+    drop(_boost);
     BUSY.fetch_sub(1, Ordering::Relaxed);
     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
     WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
     finished(p);
+}
+
+/// Temporarily raises a background pipeline worker's Win32 thread priority while
+/// a title/render thread is blocked waiting for that pipeline (`LARP_PIPELINE_BOOST`).
+mod boost {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, OpenThread, SetThreadPriority,
+        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        THREAD_SET_INFORMATION,
+    };
+
+    use super::Pending;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = !std::env::var_os("LARP_PIPELINE_BOOST")
+                .and_then(|v| v.into_string().ok())
+                .is_some_and(|v| matches!(v.trim(), "0" | "off"));
+            tracing::info!(
+                on,
+                "pipelines: worker priority boost during waits (LARP_PIPELINE_BOOST, =0 off)"
+            );
+            on
+        })
+    }
+
+    const ERROR_RETURN: i32 = i32::MAX;
+
+    pub(super) fn raised_for(own: i32) -> i32 {
+        if own == ERROR_RETURN {
+            THREAD_PRIORITY_NORMAL
+        } else {
+            own.clamp(THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_HIGHEST)
+        }
+    }
+
+    static RAISED: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn worker_takes(p: &Pending) -> i32 {
+        if !on() {
+            return ERROR_RETURN;
+        }
+        // SAFETY: Win32 thread priority/ID queries on the active thread.
+        unsafe {
+            let restore = GetThreadPriority(GetCurrentThread());
+            p.maker.store(GetCurrentThreadId(), Ordering::SeqCst);
+            if p.waiters.load(Ordering::SeqCst) > 0 {
+                RAISED.fetch_add(1, Ordering::Relaxed);
+                let target = p.raised.load(Ordering::SeqCst).max(THREAD_PRIORITY_NORMAL);
+                SetThreadPriority(GetCurrentThread(), target);
+            }
+            restore
+        }
+    }
+
+    pub(super) fn worker_leaves(p: &Pending, restore: i32) {
+        if !on() {
+            return;
+        }
+        p.maker.store(0, Ordering::SeqCst);
+        if restore != ERROR_RETURN {
+            // SAFETY: restores the worker thread's priority saved at entry.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), restore);
+            }
+        }
+    }
+
+    fn set_maker(p: &Pending, priority: i32) -> bool {
+        let id = p.maker.load(Ordering::SeqCst);
+        if id == 0 {
+            return false;
+        }
+        // SAFETY: sets priority on the live maker thread matching `id`, then closes the handle.
+        unsafe {
+            let thread = OpenThread(THREAD_SET_INFORMATION, 0, id);
+            if thread.is_null() {
+                return false;
+            }
+            let set = SetThreadPriority(thread, priority) != 0;
+            CloseHandle(thread);
+            set
+        }
+    }
+
+    pub(super) struct Waiting<'a>(&'a Pending);
+
+    impl<'a> Waiting<'a> {
+        pub(super) fn begin(p: &'a Pending) -> Waiting<'a> {
+            if on() {
+                p.waiters.fetch_add(1, Ordering::SeqCst);
+                // SAFETY: reads calling waiter thread's priority.
+                let wanted = raised_for(unsafe { GetThreadPriority(GetCurrentThread()) });
+                let priority = p.raised.fetch_max(wanted, Ordering::SeqCst).max(wanted);
+                if set_maker(p, priority) {
+                    RAISED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Waiting(p)
+        }
+    }
+
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            if on() && self.0.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && !self.0.finished() {
+                self.0.raised.store(i32::MIN, Ordering::SeqCst);
+                let base = if super::bulk_building() {
+                    THREAD_PRIORITY_NORMAL
+                } else {
+                    THREAD_PRIORITY_BELOW_NORMAL
+                };
+                set_maker(self.0, base);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
