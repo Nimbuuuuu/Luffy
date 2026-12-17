@@ -488,6 +488,7 @@ fn patch_backbuffer_budget(
     h: u32,
     ui: Option<(u32, u32)>,
 ) -> bool {
+    larp_gpu::set_title_output(w, h);
     let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {

@@ -200,13 +200,33 @@ pub fn options() -> Options {
     }
     let mut o = parse(&text.unwrap_or_default());
     if o.res.is_none() && o.auto_res {
-        o.res = screen_size();
-        match o.res {
-            Some((w, h)) => eprintln!("uw: auto_res: using the monitor's {w}x{h}"),
-            None => eprintln!("uw: auto_res: monitor size unknown or out of range; resolution left alone"),
+        let allow_over_4k = std::env::var("LARP_UW_ALLOW_OVER_4K").is_ok_and(|v| v.trim() == "1");
+        o.res = screen_size().map(|(w, h)| {
+            let (cw, ch) = cap_auto_res(w, h, allow_over_4k);
+            if (cw, ch) != (w, h) {
+                eprintln!(
+                    "uw: auto_res: capped >4K virtual/DSR {w}x{h} to {cw}x{ch} \
+                     (set Resolution in Launcher or LARP_UW_ALLOW_OVER_4K=1 to keep >4K)"
+                );
+            } else {
+                eprintln!("uw: auto_res: using the monitor's {w}x{h}");
+            }
+            (cw, ch)
+        });
+        if o.res.is_none() {
+            eprintln!("uw: auto_res: monitor size unknown or out of range; resolution left alone");
         }
     }
     o
+}
+
+fn cap_auto_res(w: u32, h: u32, allow_over_4k: bool) -> (u32, u32) {
+    if allow_over_4k || u64::from(w) * u64::from(h) <= 3840 * 2160 || h == 0 || w == 0 {
+        return (w, h);
+    }
+    let nw = ((w as u64 * 1600) / u64::from(h)).clamp(640, 2560) as u32 & !1;
+    let nh = ((u64::from(h) * u64::from(nw)) / u64::from(w)).clamp(360, 2160) as u32 & !1;
+    (nw.max(640), nh.max(360))
 }
 
 /// The primary monitor's size in pixels, if it is inside the range res_x/res_y accept.
@@ -282,6 +302,16 @@ mod tests {
         let before = unsafe { GetThreadDpiAwarenessContext() };
         let _ = screen_size();
         assert_ne!(unsafe { AreDpiAwarenessContextsEqual(before, GetThreadDpiAwarenessContext()) }, 0);
+    }
+
+    #[test]
+    fn cap_auto_res_protects_against_over_4k_dsr_while_keeping_explicit_and_native() {
+        assert_eq!(cap_auto_res(3840, 2400, false), (2560, 1600));
+        assert_eq!(cap_auto_res(5120, 2880, false), (2560, 1440));
+        assert_eq!(cap_auto_res(2560, 1600, false), (2560, 1600));
+        assert_eq!(cap_auto_res(3440, 1440, false), (3440, 1440));
+        assert_eq!(cap_auto_res(3840, 2160, false), (3840, 2160));
+        assert_eq!(cap_auto_res(3840, 2400, true), (3840, 2400));
     }
 
     #[test]
