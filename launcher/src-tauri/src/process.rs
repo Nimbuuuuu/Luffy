@@ -59,6 +59,8 @@ struct Active {
     kind: Option<Kind>,
     child: Option<Child>,
     cancelled: bool,
+    instrumented: bool,
+    validator_jsonl: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -72,8 +74,13 @@ impl Runner {
         *self.validator_launch.lock().unwrap() = cfg;
     }
 
-    pub fn active_pid(&self) -> Option<u32> {
-        self.active.lock().unwrap().child.as_ref().map(Child::id)
+    pub fn active_instrumentation(&self) -> (Option<u32>, bool, Option<PathBuf>) {
+        let g = self.active.lock().unwrap();
+        (
+            g.child.as_ref().map(Child::id),
+            g.instrumented,
+            g.validator_jsonl.clone(),
+        )
     }
 }
 
@@ -966,6 +973,7 @@ impl Runner {
             config.launch.dlss_preset = DEFAULT.into();
         }
         let mut first = prepare_command(&config, &root, kind)?;
+        let mut active_jsonl = None;
         if kind == Kind::Play {
             let vcfg = self.validator_launch.lock().unwrap().clone();
             if let Some((telemetry_log, extra_env)) = vcfg {
@@ -973,11 +981,12 @@ impl Runner {
                     let _ = fs::create_dir_all(parent);
                 }
                 first
-                    .env("LARP_VALIDATOR_LOG", telemetry_log)
+                    .env("LARP_VALIDATOR_LOG", &telemetry_log)
                     .env("LARP_VALIDATOR_GPU_PASSES", "1");
                 for (k, v) in extra_env {
                     first.env(k, v);
                 }
+                active_jsonl = Some(telemetry_log);
             }
             settings::save(&config.paths.data_dir, &changes)?;
         }
@@ -1005,6 +1014,8 @@ impl Runner {
             kind: Some(kind),
             child: None,
             cancelled: false,
+            instrumented: active_jsonl.is_some(),
+            validator_jsonl: active_jsonl,
         };
         drop(active);
         let runner = self.clone();

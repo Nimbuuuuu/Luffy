@@ -38,13 +38,16 @@ pub struct CaptureState {
     pub validator_jsonl: PathBuf,
     pub markers_json: PathBuf,
     pub elevated_presentmon: bool,
+    pub instrumented: bool,
+    pub warning: Option<String>,
+    pub armed_waiting: AtomicBool,
     pub pmon_child: Mutex<Option<Child>>,
     pub markers: Mutex<Vec<CaptureMarker>>,
     pub stop_signal: AtomicBool,
     pub guided_benchmark: bool,
     pub guided_scene: String,
     pub duration_secs: u64,
-    pub start_epoch_ms: u64,
+    pub start_epoch_ms: Mutex<u64>,
     pub config: crate::config::Config,
 }
 
@@ -53,6 +56,8 @@ pub struct CaptureState {
 pub struct CaptureStatusEvent {
     pub capturing: bool,
     pub guided: bool,
+    pub armed_waiting: bool,
+    pub instrumented: bool,
     pub phase: String,
     pub remaining_secs: u64,
     pub elapsed_secs: u64,
@@ -60,6 +65,7 @@ pub struct CaptureStatusEvent {
     pub capture_dir: String,
     pub jsonl_path: String,
     pub csv_path: String,
+    pub warning: Option<String>,
     pub message: String,
 }
 
@@ -164,6 +170,7 @@ pub fn find_validator_exe(base: &Path, larp_exe: &Path) -> Result<PathBuf> {
 pub fn auto_discover(
     base: &Path,
     config: &crate::config::Config,
+    process_runner: &crate::process::Runner,
 ) -> Result<serde_json::Value> {
     let exe = find_validator_exe(base, &config.paths.larp_exe)?;
     let mut cmd = crate::process::command(exe);
@@ -183,7 +190,24 @@ pub fn auto_discover(
         "discover failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Ok(serde_json::from_slice(&out.stdout)?)
+    let mut val: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let (runner_pid, runner_inst, runner_jsonl) = process_runner.active_instrumentation();
+    let disc_pid = val.get("activePid").and_then(|v| v.as_u64()).map(|n| n as u32);
+    let effective_pid = disc_pid.or(runner_pid);
+    let is_instrumented = effective_pid.is_some() && runner_pid == effective_pid && runner_inst;
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(p) = effective_pid {
+            obj.insert("activePid".into(), serde_json::json!(p));
+            if obj.get("activeProcessName").is_none_or(|v| v.is_null()) {
+                obj.insert("activeProcessName".into(), serde_json::json!("Luffy.exe"));
+            }
+        }
+        obj.insert("activeInstrumented".into(), serde_json::json!(is_instrumented));
+        if is_instrumented && let Some(jp) = runner_jsonl {
+            obj.insert("validatorJsonl".into(), serde_json::json!(jp.display().to_string()));
+        }
+    }
+    Ok(val)
 }
 
 pub fn install_presentmon(base: &Path, larp_exe: &Path) -> Result<PathBuf> {
@@ -474,20 +498,33 @@ pub fn start_capture(
         ensure!(g.is_none(), "A live gameplay capture session is already active");
     }
 
-    let disc = auto_discover(&base, &req.config)?;
+    let disc = auto_discover(&base, &req.config, &process_runner)?;
     let pmon_path = disc
         .get("presentmonExe")
         .and_then(|v| v.as_str())
         .map(PathBuf::from)
         .filter(|p| p.is_file());
+    let (runner_pid, runner_inst, _) = process_runner.active_instrumentation();
     let active_pid = req
         .target_pid
-        .or_else(|| process_runner.active_pid())
+        .or(runner_pid)
         .or_else(|| disc.get("activePid").and_then(|v| v.as_u64()).map(|n| n as u32));
     let can_direct = disc
         .get("presentmonCanRunDirect")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+
+    let already_running_uninstrumented =
+        active_pid.is_some_and(|p| !(runner_pid == Some(p) && runner_inst));
+    let instrumented = !already_running_uninstrumented;
+    let capture_warning = if already_running_uninstrumented {
+        Some(format!(
+            "GTA VI (PID {}) is already running WITHOUT validator telemetry (LARP_VALIDATOR_LOG). GPU pass timings (DXR/raster), PSO stalls & CardMem events will be missing. Close the game, click Guided Benchmark / Auto Capture FIRST, then click Play.",
+            active_pid.unwrap()
+        ))
+    } else {
+        None
+    };
 
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -511,19 +548,23 @@ pub fn start_capture(
             "native" => {
                 extra_env.push(("LARP_UPSCALER".into(), "off".into()));
                 extra_env.push(("LARP_TITLE_RENDER_SCALE".into(), "1/1".into()));
+                extra_env.push(("LARP_TEXTURE_DETAIL".into(), "full".into()));
             }
-            "title_taau" => extra_env.push(("LARP_UPSCALER".into(), "off".into())),
+            "title_taau" => {
+                extra_env.push(("LARP_UPSCALER".into(), "off".into()));
+                extra_env.push(("LARP_TEXTURE_DETAIL".into(), "full".into()));
+            }
             "dlss_quality" => {
                 extra_env.push(("LARP_UPSCALER".into(), "dlss".into()));
-                extra_env.push(("LARP_UPSCALER_SCALE".into(), "quality".into()));
+                extra_env.push(("LARP_UPSCALER_SCALE".into(), "0.667".into()));
             }
             "dlss_balanced" => {
                 extra_env.push(("LARP_UPSCALER".into(), "dlss".into()));
-                extra_env.push(("LARP_UPSCALER_SCALE".into(), "balanced".into()));
+                extra_env.push(("LARP_UPSCALER_SCALE".into(), "0.58".into()));
             }
             "dlss_performance" => {
                 extra_env.push(("LARP_UPSCALER".into(), "dlss".into()));
-                extra_env.push(("LARP_UPSCALER_SCALE".into(), "performance".into()));
+                extra_env.push(("LARP_UPSCALER_SCALE".into(), "0.5".into()));
             }
             _ => {}
         }
@@ -548,6 +589,7 @@ pub fn start_capture(
         "world_gameplay".to_owned()
     };
 
+    let armed_before_launch = active_pid.is_none();
     let now = epoch_ms();
     let initial_marker = CaptureMarker {
         ts_ms: now,
@@ -555,49 +597,64 @@ pub fn start_capture(
         state: initial_phase.clone(),
         source: if req.guided_benchmark { "guided_benchmark" } else { "auto_capture" }.into(),
     };
-    write_markers(&markers_path, &[initial_marker.clone()])?;
+    write_markers(
+        &markers_path,
+        instrumented,
+        capture_warning.as_deref(),
+        std::slice::from_ref(&initial_marker),
+    )?;
 
+    let need_uac = req.elevate_presentmon && !can_direct;
+    // When armed before launch with direct ETW, defer spawning PresentMon until Play spawns
+    // the instrumented child PID (avoids premature --timed cutoff and matches exact PID).
+    // With UAC elevation, launch PresentMon --process_name immediately so UAC runs cleanly on desktop
+    // without timed expiry during game startup.
     let pmon_child = if let Some(ref pmon) = pmon_path {
-        spawn_presentmon(
-            pmon,
-            &csv_path,
-            active_pid,
-            duration_secs,
-            req.elevate_presentmon && !can_direct,
-        )
-        .ok()
-        .flatten()
+        if armed_before_launch && !need_uac {
+            None
+        } else {
+            let pmon_timed = if armed_before_launch { 0 } else { duration_secs };
+            spawn_presentmon(pmon, &csv_path, active_pid, pmon_timed, need_uac)
+                .ok()
+                .flatten()
+        }
     } else {
         None
     };
 
-    let pmon_active = pmon_path.is_some() && (pmon_child.is_some() || (req.elevate_presentmon && !can_direct));
+    let pmon_active = pmon_path.is_some()
+        && (pmon_child.is_some() || need_uac || armed_before_launch);
     let state = Arc::new(CaptureState {
         capture_dir: capture_dir.clone(),
         presentmon_exe: pmon_path.clone(),
         presentmon_csv: csv_path.clone(),
         validator_jsonl: jsonl_path.clone(),
         markers_json: markers_path,
-        elevated_presentmon: req.elevate_presentmon && !can_direct,
+        elevated_presentmon: need_uac,
+        instrumented,
+        warning: capture_warning.clone(),
+        armed_waiting: AtomicBool::new(armed_before_launch),
         pmon_child: Mutex::new(pmon_child),
         markers: Mutex::new(vec![initial_marker]),
         stop_signal: AtomicBool::new(false),
         guided_benchmark: req.guided_benchmark,
         guided_scene: req.guided_scene.clone(),
         duration_secs,
-        start_epoch_ms: now,
+        start_epoch_ms: Mutex::new(now),
         config: req.config.clone(),
     });
     *runner.capture.lock().unwrap() = Some(state.clone());
 
-    let msg = if let Some(pid) = active_pid {
+    let msg = if let Some(ref w) = capture_warning {
+        w.clone()
+    } else if let Some(pid) = active_pid {
         if pmon_active {
-            format!("Capturing PID {pid} via PresentMon + Validator JSONL…")
+            format!("Capturing instrumented PID {pid} via PresentMon + GPU pass telemetry…")
         } else {
-            format!("Capturing PID {pid} via JSONL/logs (PresentMon direct ETW requires Admin or Performance Log Users)…")
+            format!("Capturing instrumented PID {pid} via JSONL/logs (PresentMon direct ETW unavailable)…")
         }
     } else {
-        "Capture armed: launch Play in Luffy WaveLauncher (auto-injecting telemetry & GPU passes)…".into()
+        "Capture armed: launch Play in Luffy WaveLauncher (auto-injecting LARP_VALIDATOR_LOG & GPU passes)…".into()
     };
 
     let _ = app.emit(
@@ -605,23 +662,114 @@ pub fn start_capture(
         CaptureStatusEvent {
             capturing: true,
             guided: state.guided_benchmark,
-            phase: initial_phase,
+            armed_waiting: armed_before_launch,
+            instrumented,
+            phase: if armed_before_launch { "armed".into() } else { initial_phase.clone() },
             remaining_secs: duration_secs,
             elapsed_secs: 0,
             presentmon_active: pmon_active,
             capture_dir: capture_dir.display().to_string(),
             jsonl_path: jsonl_path.display().to_string(),
             csv_path: csv_path.display().to_string(),
+            warning: capture_warning.clone(),
             message: msg,
         },
     );
 
-    if state.guided_benchmark {
+    if armed_before_launch || state.guided_benchmark {
         let app_bg = app.clone();
         let runner_bg = runner.clone();
         let proc_bg = process_runner.clone();
         let base_bg = base.clone();
         std::thread::spawn(move || {
+            // Wait for instrumented Play launch & world entry when armed beforehand
+            if armed_before_launch {
+                let mut attached_pmon = state.pmon_child.lock().unwrap().is_some() || need_uac;
+                let mut pid_seen_at: Option<std::time::Instant> = None;
+                loop {
+                    if state.stop_signal.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let (cur_pid, cur_inst, _) = proc_bg.active_instrumentation();
+                    if let Some(pid) = cur_pid {
+                        if pid_seen_at.is_none() {
+                            pid_seen_at = Some(std::time::Instant::now());
+                        }
+                        if !attached_pmon && let Some(ref pmon) = state.presentmon_exe {
+                            if let Ok(Some(ch)) = spawn_presentmon(pmon, &state.presentmon_csv, Some(pid), 0, false) {
+                                *state.pmon_child.lock().unwrap() = Some(ch);
+                                attached_pmon = true;
+                            }
+                        }
+                        let entered_world = !state.guided_benchmark
+                            || !state.armed_waiting.load(Ordering::Acquire)
+                            || jsonl_has_world_gameplay(&state.validator_jsonl)
+                            || pid_seen_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(60));
+                        if entered_world {
+                            state.armed_waiting.store(false, Ordering::Release);
+                            let world_ts = epoch_ms();
+                            *state.start_epoch_ms.lock().unwrap() = world_ts;
+                            if let Ok(mut mg) = state.markers.lock()
+                                && let Some(first_m) = mg.first_mut()
+                            {
+                                first_m.ts_ms = world_ts;
+                                first_m.elapsed_sec = 0;
+                                let _ = write_markers(
+                                    &state.markers_json,
+                                    state.instrumented,
+                                    state.warning.as_deref(),
+                                    &mg,
+                                );
+                            }
+                            let _ = app_bg.emit(
+                                "validator-capture-status",
+                                CaptureStatusEvent {
+                                    capturing: true,
+                                    guided: state.guided_benchmark,
+                                    armed_waiting: false,
+                                    instrumented: cur_inst || state.instrumented,
+                                    phase: initial_phase.clone(),
+                                    remaining_secs: state.duration_secs,
+                                    elapsed_secs: 0,
+                                    presentmon_active: attached_pmon,
+                                    capture_dir: state.capture_dir.display().to_string(),
+                                    jsonl_path: state.validator_jsonl.display().to_string(),
+                                    csv_path: state.presentmon_csv.display().to_string(),
+                                    warning: state.warning.clone(),
+                                    message: format!(
+                                        "Live telemetry active on PID {pid} ({}).",
+                                        if state.guided_benchmark { "Guided 120s timer started" } else { "Auto Capture recording" }
+                                    ),
+                                },
+                            );
+                            break;
+                        }
+                        let waited = pid_seen_at.map_or(0, |t| t.elapsed().as_secs());
+                        let _ = app_bg.emit(
+                            "validator-capture-status",
+                            CaptureStatusEvent {
+                                capturing: true,
+                                guided: state.guided_benchmark,
+                                armed_waiting: true,
+                                instrumented: cur_inst || state.instrumented,
+                                phase: "loading".into(),
+                                remaining_secs: state.duration_secs,
+                                elapsed_secs: waited,
+                                presentmon_active: attached_pmon,
+                                capture_dir: state.capture_dir.display().to_string(),
+                                jsonl_path: state.validator_jsonl.display().to_string(),
+                                csv_path: state.presentmon_csv.display().to_string(),
+                                warning: state.warning.clone(),
+                                message: format!("Game loading (PID {pid}, {waited}s) — Guided 120s timer starts on world entry (or click a Scene Marker below to start now)…"),
+                            },
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+            if !state.guided_benchmark {
+                return;
+            }
             let total = state.duration_secs.max(20);
             let q = total / 4;
             let mut last_phase = if state.guided_scene == "all_120s" {
@@ -656,6 +804,8 @@ pub fn start_capture(
                     CaptureStatusEvent {
                         capturing: true,
                         guided: true,
+                        armed_waiting: false,
+                        instrumented: state.instrumented,
                         phase: phase.clone(),
                         remaining_secs: total.saturating_sub(elapsed),
                         elapsed_secs: elapsed,
@@ -663,6 +813,7 @@ pub fn start_capture(
                         capture_dir: state.capture_dir.display().to_string(),
                         jsonl_path: state.validator_jsonl.display().to_string(),
                         csv_path: state.presentmon_csv.display().to_string(),
+                        warning: state.warning.clone(),
                         message: format!(
                             "Guided 120s Benchmark — Phase: {} ({}s remaining)",
                             phase,
@@ -777,15 +928,34 @@ fn terminate_presentmon(cap: &CaptureState) {
     }
 }
 
-fn write_markers(path: &Path, markers: &[CaptureMarker]) -> Result<()> {
-    let json = serde_json::json!({ "markers": markers });
+fn write_markers(
+    path: &Path,
+    instrumented: bool,
+    warning: Option<&str>,
+    markers: &[CaptureMarker],
+) -> Result<()> {
+    let json = serde_json::json!({
+        "instrumented": instrumented,
+        "warning": warning,
+        "markers": markers,
+    });
     fs::write(path, serde_json::to_string_pretty(&json)?)?;
     Ok(())
 }
 
+fn jsonl_has_world_gameplay(path: &Path) -> bool {
+    let Ok(txt) = fs::read_to_string(path) else { return false };
+    txt.contains("\"state\":\"world_gameplay\"")
+        || txt.contains("\"state\":\"walking\"")
+        || txt.contains("\"state\":\"driving\"")
+        || txt.contains("\"state\":\"combat\"")
+}
+
 fn record_marker_on(cap: &CaptureState, state: &str, source: &str) -> Result<()> {
+    cap.armed_waiting.store(false, Ordering::Release);
     let now = epoch_ms();
-    let elapsed_sec = now.saturating_sub(cap.start_epoch_ms) / 1000;
+    let start_ms = *cap.start_epoch_ms.lock().unwrap();
+    let elapsed_sec = now.saturating_sub(start_ms) / 1000;
     let marker = CaptureMarker {
         ts_ms: now,
         elapsed_sec,
@@ -794,7 +964,7 @@ fn record_marker_on(cap: &CaptureState, state: &str, source: &str) -> Result<()>
     };
     let mut guard = cap.markers.lock().unwrap();
     guard.push(marker);
-    write_markers(&cap.markers_json, &guard)?;
+    write_markers(&cap.markers_json, cap.instrumented, cap.warning.as_deref(), &guard)?;
     Ok(())
 }
 
@@ -819,19 +989,26 @@ pub fn stop_capture(
     cap.stop_signal.store(true, Ordering::Release);
     terminate_presentmon(&cap);
 
+    let elapsed_secs = epoch_ms().saturating_sub(*cap.start_epoch_ms.lock().unwrap()) / 1000;
     let _ = app.emit(
         "validator-capture-status",
         CaptureStatusEvent {
             capturing: false,
             guided: cap.guided_benchmark,
+            armed_waiting: false,
+            instrumented: cap.instrumented,
             phase: "analyzing".into(),
             remaining_secs: 0,
-            elapsed_secs: epoch_ms().saturating_sub(cap.start_epoch_ms) / 1000,
+            elapsed_secs,
             presentmon_active: false,
             capture_dir: cap.capture_dir.display().to_string(),
             jsonl_path: cap.validator_jsonl.display().to_string(),
             csv_path: cap.presentmon_csv.display().to_string(),
-            message: "Capture stopped — analyzing captured gameplay trace & generating diagnostic bundle…".into(),
+            warning: cap.warning.clone(),
+            message: cap.warning.as_ref().map_or_else(
+                || "Capture stopped — analyzing captured gameplay trace & generating diagnostic bundle…".into(),
+                |w| format!("Capture stopped WITH INCOMPLETE TELEMETRY ({w}) — analyzing PresentMon trace…"),
+            ),
         },
     );
 

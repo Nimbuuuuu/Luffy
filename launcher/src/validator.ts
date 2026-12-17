@@ -40,6 +40,8 @@ export interface ValidatorRunStatus {
 export interface CaptureStatusEvent {
   capturing: boolean
   guided: boolean
+  armedWaiting: boolean
+  instrumented: boolean
   phase: string
   remainingSecs: number
   elapsedSecs: number
@@ -47,6 +49,7 @@ export interface CaptureStatusEvent {
   captureDir: string
   jsonlPath: string
   csvPath: string
+  warning?: string | null
   message: string
 }
 
@@ -66,11 +69,14 @@ const st = {
   includeMatrix: true,
   elevatePresentmon: true,
   guidedScene: 'all_120s' as 'all_120s' | 'walking' | 'driving' | 'combat' | 'dense_world',
-  benchResolution: '' as '' | '1280x720' | '1920x1080' | '2560x1440' | '3840x2160',
+  benchResolution: '' as '' | '1280x720' | '1920x1080' | '2560x1440' | '2560x1600' | '3840x2160',
   benchRt: 'hardware' as 'hardware' | 'off',
   benchReconstruction: '' as '' | 'native' | 'title_taau' | 'dlss_quality' | 'dlss_balanced' | 'dlss_performance',
   capturing: false,
   captureGuided: false,
+  captureArmedWaiting: false,
+  captureInstrumented: true,
+  captureWarning: '' as string,
   capturePhase: 'idle',
   captureRemainingSecs: 0,
   captureElapsedSecs: 0,
@@ -131,11 +137,17 @@ export function onValidatorStatusEvent(payload: ValidatorRunStatus, refreshUi: (
 export function onValidatorCaptureEvent(payload: CaptureStatusEvent, refreshUi: () => void, showNotice: (msg: string, err?: boolean) => void): void {
   st.capturing = payload.capturing
   st.captureGuided = payload.guided
+  st.captureArmedWaiting = Boolean(payload.armedWaiting)
+  st.captureInstrumented = payload.instrumented ?? true
+  st.captureWarning = payload.warning || ''
   st.capturePhase = payload.phase
   st.captureRemainingSecs = payload.remainingSecs
   st.captureElapsedSecs = payload.elapsedSecs
   st.capturePresentmonActive = payload.presentmonActive
   st.captureMsg = payload.message
+  if (payload.warning && payload.capturing) {
+    showNotice(payload.warning, true)
+  }
   if (!payload.capturing && payload.jsonlPath) {
     st.validatorLogPath = payload.jsonlPath
   }
@@ -143,7 +155,7 @@ export function onValidatorCaptureEvent(payload: CaptureStatusEvent, refreshUi: 
     st.presentmonCsv = payload.csvPath
   }
   if (!payload.capturing && payload.phase === 'analyzing') {
-    showNotice(payload.message)
+    showNotice(payload.message, !st.captureInstrumented)
   }
   refreshUi()
 }
@@ -272,8 +284,9 @@ export function renderValidator(cfg: Config): string {
       ${st.capturing ? `
       <div class="val-capture-bar">
         <div>
-          <b>${st.captureGuided ? `Guided 120s Benchmark (${st.captureRemainingSecs}s left)` : `Live Auto Capture (${st.captureElapsedSecs}s)`}</b>
-          <div class="val-kpi-sub">Active Phase: <b>${esc(st.capturePhase)}</b> · PresentMon ETW: ${st.capturePresentmonActive ? 'Active' : 'JSONL Fallback'}</div>
+          <b>${st.captureArmedWaiting ? 'Armed — Waiting for Play / World Entry' : st.captureGuided ? `Guided 120s Benchmark (${st.captureRemainingSecs}s left)` : `Live Auto Capture (${st.captureElapsedSecs}s)`}</b>
+          <div class="val-kpi-sub">Active Phase: <b>${esc(st.capturePhase)}</b> · PresentMon ETW: ${st.capturePresentmonActive ? 'Active' : 'JSONL Fallback'} · Telemetry: ${st.captureInstrumented ? 'Instrumented' : '<b style="color:#ff6262">UNINSTRUMENTED (Missing GPU Passes)</b>'}</div>
+          ${st.captureWarning ? `<div class="val-kpi-sub" style="color:#ff6262;margin-top:4px"><b>${esc(st.captureWarning)}</b></div>` : ''}
         </div>
         <div class="val-marker-row">
           <span style="font-size:11.5px;color:var(--fg-muted)">Manual Scene Markers:</span>
@@ -307,7 +320,7 @@ function renderOverview(cfg: Config): string {
           <div class="setting-info">
             <span class="setting-label">Automatic Runtime &amp; Telemetry Discovery</span>
             <p class="setting-desc">
-              Runtime Process: <b>${d?.activePid ? `${esc(d.activeProcessName)} (PID ${d.activePid})` : 'Armed — launch Play to attach automatically'}</b> ·
+              Runtime Process: <b>${d?.activePid ? `${esc(d.activeProcessName)} (PID ${d.activePid}) ${d.activeInstrumented ? '<span class="val-badge pass">Instrumented</span>' : '<span class="val-badge fail">No Telemetry (Close &amp; Arm Capture before Play)</span>'}` : 'Armed — start Capture/Benchmark first, then launch Play'}</b> ·
               PresentMon: <b>${d?.presentmonExe ? esc(d.presentmonKind) : 'Not detected'}</b> (${d?.presentmonCanRunDirect ? 'Direct ETW OK' : 'UAC elevation recommended'})
             </p>
             <p class="setting-desc">
@@ -340,6 +353,7 @@ function renderOverview(cfg: Config): string {
               <option value="1280x720"${st.benchResolution === '1280x720' ? ' selected' : ''}>720p (1280×720)</option>
               <option value="1920x1080"${st.benchResolution === '1920x1080' ? ' selected' : ''}>1080p (1920×1080)</option>
               <option value="2560x1440"${st.benchResolution === '2560x1440' ? ' selected' : ''}>1440p (2560×1440)</option>
+              <option value="2560x1600"${st.benchResolution === '2560x1600' ? ' selected' : ''}>1600p (2560×1600 Laptop Native)</option>
               <option value="3840x2160"${st.benchResolution === '3840x2160' ? ' selected' : ''}>4K (3840×2160)</option>
             </select>
             <select class="select-native" id="val-bench-rt" title="RT diagnostic toggle">

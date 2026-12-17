@@ -18,6 +18,20 @@ pub struct TimelineMarker {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MarkerBundle {
+    pub markers: Vec<TimelineMarker>,
+    pub instrumented: Option<bool>,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentMonTimestampUnit {
+    Seconds,
+    Milliseconds,
+    AutoDetect,
+}
+
 #[derive(Debug, Clone)]
 struct FrameSample {
     rel_ms: f64,
@@ -65,9 +79,10 @@ pub fn run_all(
     let tools = detect_tools();
     let (synth_frames, synth_avg_ms) = measure_synthetic_queue_pacing(ctx, synthetic_frames.max(10));
 
-    let mut external_markers = markers_path
-        .and_then(|p| load_markers_file(p).ok())
+    let marker_bundle = markers_path
+        .and_then(|p| load_markers_bundle(p).ok())
         .unwrap_or_default();
+    let mut external_markers = marker_bundle.markers.clone();
 
     let jsonl_data = validator_jsonl.and_then(|p| parse_validator_jsonl_raw(p).ok());
     if let Some(ref j) = jsonl_data {
@@ -79,6 +94,7 @@ pub fn run_all(
     if let Some(csv) = presentmon_csv {
         match parse_presentmon_csv(csv, &external_markers, jsonl_data.as_ref()) {
             Ok(mut rep) => {
+                apply_instrumentation_warning(&mut rep, &marker_bundle, jsonl_data.as_ref());
                 rep.synthetic_queue_frames = synth_frames;
                 rep.synthetic_avg_submit_ms = synth_avg_ms;
                 rep.tools = tools;
@@ -392,6 +408,18 @@ pub fn enrich_bottlenecks_with_context(
         ),
         _ => "Unverified: no per-frame world gameplay trace supplied yet; run Auto Capture during walking/driving/combat.".into(),
     };
+    // Prepend instrumentation incomplete notice if PresentMon captured an uninstrumented run
+    if let Some(pmv) = perf.presentmon_validation.as_ref()
+        && let Some(inst_warn) = pmv.warnings.iter().find(|w| {
+            w.contains("Incomplete") || w.contains("LARP_VALIDATOR_LOG") || w.contains("without")
+        })
+        && !perf.world_low_fps_diagnosis.contains(inst_warn)
+    {
+        perf.world_low_fps_diagnosis = format!(
+            "[WARNING: {inst_warn}] {}",
+            perf.world_low_fps_diagnosis
+        );
+    }
     perf.ranked_bottlenecks = ranked;
 }
 
@@ -490,20 +518,25 @@ fn measure_synthetic_queue_pacing(ctx: &GpuCtx, frames: usize) -> (usize, f64) {
     (done, avg)
 }
 
+#[allow(dead_code)]
 pub fn load_markers_file(path: &Path) -> anyhow::Result<Vec<TimelineMarker>> {
+    Ok(load_markers_bundle(path)?.markers)
+}
+
+pub fn load_markers_bundle(path: &Path) -> anyhow::Result<MarkerBundle> {
     let text = std::fs::read_to_string(path)?;
-    let val = Json::parse(&text)?;
+    let val = Json::parse(text.trim_start_matches('\u{FEFF}'))?;
     let arr = val
         .get("markers")
         .and_then(Json::as_arr)
         .or_else(|| val.as_arr())
         .ok_or_else(|| anyhow::anyhow!("Invalid markers JSON"))?;
-    let mut out = Vec::new();
+    let mut markers = Vec::new();
     for item in arr {
         if let Some(ts) = item.get("ts_ms").or_else(|| item.get("tsMs")).and_then(Json::as_f64)
             && let Some(cat) = item.get("state").or_else(|| item.get("category")).and_then(Json::as_str)
         {
-            out.push(TimelineMarker {
+            markers.push(TimelineMarker {
                 ts_ms: ts,
                 category: normalize_category(cat),
                 source: item
@@ -514,8 +547,52 @@ pub fn load_markers_file(path: &Path) -> anyhow::Result<Vec<TimelineMarker>> {
             });
         }
     }
-    out.sort_by(|a, b| a.ts_ms.total_cmp(&b.ts_ms));
-    Ok(out)
+    markers.sort_by(|a, b| a.ts_ms.total_cmp(&b.ts_ms));
+    let instrumented = val.get("instrumented").and_then(Json::as_bool);
+    let warning = val
+        .get("warning")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(MarkerBundle {
+        markers,
+        instrumented,
+        warning,
+    })
+}
+
+fn apply_instrumentation_warning(
+    rep: &mut PerformanceReport,
+    bundle: &MarkerBundle,
+    jsonl: Option<&JsonlParsed>,
+) {
+    let explicit_uninstrumented = bundle.instrumented == Some(false);
+    let missing_jsonl = jsonl.is_none();
+    let missing_passes = rep.gpu_passes.is_empty();
+    if !explicit_uninstrumented && !missing_jsonl && !missing_passes {
+        return;
+    }
+
+    let warning_msg = bundle.warning.clone().unwrap_or_else(|| {
+        if explicit_uninstrumented || missing_jsonl {
+            "Incomplete capture: game process was launched without LARP_VALIDATOR_LOG telemetry — GPU pass breakdown (DXR/raster), CardMem pressure events & frame markers unavailable. Close GTA VI first, start Capture/Benchmark in WaveLauncher, then click Play.".to_owned()
+        } else {
+            "Incomplete GPU telemetry: validator JSONL contained no cardzones gpu_pass_summary events (verify LARP_VALIDATOR_GPU_PASSES=1 and >= 5s of in-world runtime).".to_owned()
+        }
+    });
+
+    if let Some(pmv) = rep.presentmon_validation.as_mut()
+        && !pmv.warnings.iter().any(|w| w == &warning_msg)
+    {
+        pmv.warnings.insert(0, warning_msg.clone());
+    }
+    if explicit_uninstrumented || missing_jsonl {
+        rep.status = TestStatus::Unverified;
+        rep.notes = format!("WARNING: {warning_msg} | {}", rep.notes);
+    } else if !rep.notes.contains(&warning_msg) {
+        rep.notes = format!("{warning_msg} | {}", rep.notes);
+    }
 }
 
 fn normalize_category(raw: &str) -> String {
@@ -545,11 +622,15 @@ pub fn parse_presentmon_csv(
     markers: &[TimelineMarker],
     jsonl: Option<&JsonlParsed>,
 ) -> anyhow::Result<PerformanceReport> {
-    let text = std::fs::read_to_string(path)?;
+    let raw_text = std::fs::read_to_string(path)?;
+    let text = raw_text.trim_start_matches('\u{FEFF}');
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header = lines.next().ok_or_else(|| anyhow::anyhow!("Empty PresentMon CSV"))?;
     let sep = if header.contains(',') { ',' } else if header.contains(';') { ';' } else { ',' };
-    let cols: Vec<&str> = header.split(sep).map(|s| s.trim().trim_matches('"')).collect();
+    let cols: Vec<&str> = header
+        .split(sep)
+        .map(|s| s.trim().trim_start_matches('\u{FEFF}').trim_matches('"'))
+        .collect();
     let find_col = |cands: &[&str]| {
         cols.iter()
             .position(|h| cands.iter().any(|c| h.eq_ignore_ascii_case(c)))
@@ -557,7 +638,7 @@ pub fn parse_presentmon_csv(
 
     let idx_presents = find_col(&["MsBetweenPresents", "FrameTime"])
         .ok_or_else(|| anyhow::anyhow!("PresentMon CSV missing MsBetweenPresents / FrameTime column"))?;
-    let schema_version = if find_col(&["GPUBusy", "CPUBusy", "FrameTime"]).is_some() {
+    let schema_version = if find_col(&["GPUBusy", "CPUBusy", "FrameTime", "CPUStartTime"]).is_some() {
         "PresentMon v2".to_owned()
     } else {
         "PresentMon v1".to_owned()
@@ -566,15 +647,29 @@ pub fn parse_presentmon_csv(
     let idx_app = find_col(&["Application"]);
     let idx_pid = find_col(&["ProcessID"]);
     let idx_sc = find_col(&["SwapChainAddress", "SwapChain"]);
-    let idx_display = find_col(&["MsBetweenDisplayChange"]);
-    let idx_disp_time = find_col(&["DisplayedTime", "MsUntilDisplayed"]);
+    let idx_present_mode = find_col(&["PresentMode"]);
+    let idx_display_change = find_col(&["MsBetweenDisplayChange"]);
+    let idx_disp_time = find_col(&["DisplayedTime"]);
+    let idx_disp_latency = find_col(&["DisplayLatency", "MsUntilDisplayed"]);
     let idx_gpu_busy = find_col(&["GPUBusy", "MsGPUActive", "GpuTime", "GPUTime"]);
     let idx_gpu_wait = find_col(&["GPUWait", "MsGPUWait"]);
     let idx_cpu_busy = find_col(&["CPUBusy", "MsCPUBusy", "CpuTime"]);
     let idx_present_api = find_col(&["MsInPresentAPI", "PresentAPITime"]);
     let idx_dropped = find_col(&["Dropped"]);
     let idx_frame_type = find_col(&["FrameType"]);
-    let idx_time_sec = find_col(&["TimeInSeconds", "CPUStartTime", "Time"]);
+
+    let idx_time_sec = find_col(&["TimeInSeconds"]);
+    let idx_cpu_start = find_col(&["CPUStartTime"]);
+    let idx_time_generic = find_col(&["Time"]);
+    let (idx_time, ts_unit) = if let Some(i) = idx_time_sec {
+        (Some(i), PresentMonTimestampUnit::Seconds)
+    } else if let Some(i) = idx_cpu_start {
+        (Some(i), PresentMonTimestampUnit::Milliseconds)
+    } else if let Some(i) = idx_time_generic {
+        (Some(i), PresentMonTimestampUnit::AutoDetect)
+    } else {
+        (None, PresentMonTimestampUnit::AutoDetect)
+    };
 
     #[derive(Default)]
     struct SwapGroup {
@@ -582,6 +677,8 @@ pub fn parse_presentmon_csv(
         pid: Option<u64>,
         swapchain: String,
         rows: Vec<FrameSample>,
+        disp_durations: Vec<Option<f64>>,
+        composed_na_count: usize,
         dropped: usize,
         generated: usize,
         gpu_busy_sum: f64,
@@ -603,7 +700,9 @@ pub fn parse_presentmon_csv(
         }
         let app = idx_app
             .and_then(|i| cells.get(i))
-            .map_or("unknown", |s| *s)
+            .map(|s| s.trim_start_matches('\u{FEFF}'))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
             .to_owned();
         let pid_str = idx_pid.and_then(|i| cells.get(i)).copied().unwrap_or("").to_owned();
         let sc = idx_sc.and_then(|i| cells.get(i)).copied().unwrap_or("default").to_owned();
@@ -623,8 +722,23 @@ pub fn parse_presentmon_csv(
         let gpu_w = idx_gpu_wait.and_then(|i| cells.get(i)).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0 && v.is_finite());
         let cpu_b = idx_cpu_busy.and_then(|i| cells.get(i)).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0 && v.is_finite());
         let pres_s = idx_present_api.and_then(|i| cells.get(i)).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0 && v.is_finite());
-        let disp_int = idx_display.and_then(|i| cells.get(i)).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0 && v.is_finite())
-            .or_else(|| idx_disp_time.and_then(|i| cells.get(i)).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0 && v.is_finite()));
+        let disp_change = idx_display_change
+            .and_then(|i| cells.get(i))
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| *v > 0.0 && v.is_finite());
+        let disp_dur = idx_disp_time
+            .and_then(|i| cells.get(i))
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| *v > 0.0 && v.is_finite());
+        let disp_lat_valid = idx_disp_latency
+            .and_then(|i| cells.get(i))
+            .is_some_and(|v| v.parse::<f64>().is_ok_and(|x| x.is_finite() && x >= 0.0));
+        let is_composed_na = disp_change.is_none()
+            && disp_dur.is_none()
+            && idx_disp_time.is_some()
+            && idx_present_mode
+                .and_then(|i| cells.get(i))
+                .is_some_and(|m| m.to_ascii_lowercase().contains("composed"));
         let dropped = idx_dropped
             .and_then(|i| cells.get(i))
             .is_some_and(|v| *v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("dropped"));
@@ -634,11 +748,15 @@ pub fn parse_presentmon_csv(
                 let lv = v.to_ascii_lowercase();
                 lv.contains("xess") || lv.contains("dlss") || lv.contains("generated") || lv.contains("fg")
             });
-        let time_ms = idx_time_sec
+        let raw_time = idx_time
             .and_then(|i| cells.get(i))
             .and_then(|v| v.parse::<f64>().ok())
-            .map(|sec| sec * 1000.0)
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0);
+        let time_ms = match ts_unit {
+            PresentMonTimestampUnit::Seconds => raw_time * 1000.0,
+            PresentMonTimestampUnit::Milliseconds | PresentMonTimestampUnit::AutoDetect => raw_time,
+        };
 
         let key = (app.clone(), pid_str.clone(), sc.clone());
         let g = groups.entry(key).or_insert_with(|| SwapGroup {
@@ -651,17 +769,29 @@ pub fn parse_presentmon_csv(
         if dropped {
             g.dropped += 1;
         }
+        if is_composed_na {
+            g.composed_na_count += 1;
+        }
         if is_gen {
             g.generated += 1;
         }
         g.gpu_busy_sum += gpu_b.unwrap_or(1.0);
+        g.disp_durations.push(if dropped { None } else { disp_dur });
         g.rows.push(FrameSample {
             rel_ms: time_ms,
             abs_ms: None,
             category: None,
             dt_ms: dt,
             present_interval_ms: dt,
-            display_interval_ms: if dropped { None } else { disp_int },
+            display_interval_ms: if dropped {
+                None
+            } else if disp_change.is_some() {
+                disp_change
+            } else if disp_dur.is_some() || disp_lat_valid {
+                disp_dur
+            } else {
+                None
+            },
             cpu_busy_ms: cpu_b,
             cpu_prep_ms: None,
             gpu_busy_ms: gpu_b,
@@ -710,6 +840,52 @@ pub fn parse_presentmon_csv(
         ));
     }
 
+    // Align PresentMon relative timestamps against markers cleanly (version-aware seconds vs ms)
+    let mut rows = best.rows;
+    let disp_durations = best.disp_durations;
+    let total_rows = rows.len();
+
+    if ts_unit == PresentMonTimestampUnit::AutoDetect && rows.len() >= 2 {
+        let raw_span = rows.last().unwrap().rel_ms - rows[0].rel_ms;
+        let dt_sum: f64 = rows[..rows.len() - 1].iter().map(|r| r.dt_ms).sum();
+        if raw_span > 0.0 && dt_sum > 10.0 && (raw_span / dt_sum) < 0.02 {
+            for r in &mut rows {
+                r.rel_ms *= 1000.0;
+            }
+        }
+    }
+
+    // In PresentMon v2 (`--v2_metrics` without `MsBetweenDisplayChange`), `DisplayedTime`
+    // holds how long a frame stayed on screen and absorbs any multi-frame DWM `NA` gap
+    // when `Composed: Flip` omits ETW display tracking (e.g. 46s focus-loss/composed hold).
+    // Filter out single boundary rows preceding multi-frame `NA` gaps so they do not
+    // distort `displayed_fps`.
+    let mut d_etw_gap_holds = 0usize;
+    if idx_display_change.is_none() && idx_disp_time.is_some() && rows.len() > 1 {
+        for i in 0..rows.len() {
+            if let Some(dur) = disp_durations.get(i).and_then(|d| *d) {
+                let mut na_run = 0usize;
+                for nxt in disp_durations.iter().skip(i + 1) {
+                    if nxt.is_none() {
+                        na_run += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if na_run >= 2 && dur > 250.0 {
+                    rows[i].display_interval_ms = None;
+                    d_etw_gap_holds += 1;
+                }
+            }
+        }
+    }
+    if best.composed_na_count > 0 || d_etw_gap_holds > 0 {
+        warnings.push(format!(
+            "PresentMon v2 DWM 'Composed: Flip' omitted display timestamps on {}/{} rows (excluded {} gap-hold boundary frames from Displayed FPS).",
+            best.composed_na_count, total_rows, d_etw_gap_holds
+        ));
+    }
+
     let validation = PresentMonValidation {
         valid: true,
         schema_version,
@@ -722,13 +898,15 @@ pub fn parse_presentmon_csv(
         warnings,
     };
 
-    // Align PresentMon relative timestamps against markers (either cumulative rel_ms or first marker anchor)
-    let mut rows = best.rows;
     let first_marker_ts = markers.first().map(|m| m.ts_ms);
     let mut accum_ms = 0.0f64;
     let base_rel = rows.first().map_or(0.0, |r| r.rel_ms);
     for (idx, r) in rows.iter_mut().enumerate() {
-        let elapsed = if r.rel_ms > base_rel { r.rel_ms - base_rel } else { accum_ms };
+        let elapsed = if idx_time.is_some() && r.rel_ms >= base_rel {
+            r.rel_ms - base_rel
+        } else {
+            accum_ms
+        };
         accum_ms += r.dt_ms;
         r.rel_ms = elapsed;
         if let Some(m0) = first_marker_ts {
@@ -941,7 +1119,11 @@ fn summarize_category(category: &str, samples: &[&FrameSample]) -> CategoryPerfS
     let pres_fps = mean_opt(&pres_dt).map(|m| 1000.0 / m.max(0.001));
 
     let disp_dt: Vec<f64> = samples.iter().filter_map(|s| s.display_interval_ms).collect();
-    let disp_fps = mean_opt(&disp_dt).map(|m| 1000.0 / m.max(0.001));
+    let disp_fps = if !samples.is_empty() && disp_dt.len() * 4 >= samples.len() {
+        mean_opt(&disp_dt).map(|m| 1000.0 / m.max(0.001))
+    } else {
+        None
+    };
 
     let gen_count = samples.iter().filter(|s| s.is_generated).count();
     let fg_avg_mult = if samples.is_empty() {
@@ -1394,5 +1576,133 @@ mod tests {
         enrich_bottlenecks_with_context(&mut rep, &mem, &pipes);
         assert_eq!(rep.ranked_bottlenecks[0].category, "Ray Tracing / BVH Walkers");
         assert!(rep.world_low_fps_diagnosis.contains("11.1 FPS"));
+    }
+
+    #[test]
+    fn parses_real_presentmon_v261_bom_cpustart_ms_displayed_time_and_segments_correctly() {
+        let pid = std::process::id();
+        let csv_path = std::env::temp_dir().join(format!("luffy_pmon_v261_real_{pid}.csv"));
+        let markers_path = std::env::temp_dir().join(format!("luffy_markers_v261_{pid}.json"));
+
+        // Reproduces exact PresentMon 2.6.1 UTF-8 BOM + CPUStartTime (ms) + Composed: Flip / Independent Flip
+        let mut csv = String::from(
+            "\u{FEFF}Application,ProcessID,SwapChainAddress,PresentRuntime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,FrameType,CPUStartTime,FrameTime,CPUBusy,CPUWait,GPULatency,GPUTime,GPUBusy,GPUWait,DisplayLatency,DisplayedTime,AnimationError,AnimationTime,MsFlipDelay,AllInputToPhotonLatency,ClickToPhotonLatency\n",
+        );
+        // Secondary SwapChain=0x0 row should lose to main 0x2085EA7E5E0 swapchain
+        csv.push_str("Luffy.exe,32356,0x0,Other,-1,0,0,Composed: Flip,Application,10.0,33.3,1.0,0.0,1.0,0.5,0.5,0.0,NA,NA,NA,NA,NA,NA,NA\n");
+
+        // Walking [0..30s]: 40 frames at 33.7ms (~29.6 FPS), Hardware Composed: Independent Flip
+        let t = 43.1088f64;
+        for i in 0..40 {
+            let ct = t + i as f64 * 750.0;
+            csv.push_str(&format!(
+                "Luffy.exe,32356,0x2085EA7E5E0,DXGI,0,512,1,Hardware Composed: Independent Flip,Application,{ct:.4},33.74,33.39,0.35,10.0,30.2,30.17,0.03,50.0,33.74,NA,{ct:.4},NA,NA,NA\n"
+            ));
+        }
+        // Driving [30..60s]: 40 frames at 36.28ms (~27.5 FPS), includes one 46170ms gap boundary before Composed NA stretch
+        for i in 0..40 {
+            let ct = 30_050.0 + i as f64 * 740.0;
+            let disp = if i == 39 { "46169.801" } else { "36.28" };
+            csv.push_str(&format!(
+                "Luffy.exe,32356,0x2085EA7E5E0,DXGI,0,512,1,Hardware Composed: Independent Flip,Application,{ct:.4},36.28,35.95,0.33,10.0,27.3,27.28,0.02,50.0,{disp},NA,{ct:.4},NA,NA,NA\n"
+            ));
+        }
+        // Combat [60..90s]: 40 frames at 40.91ms (~24.4 FPS), Composed: Flip with NA DisplayedTime
+        for i in 0..40 {
+            let ct = 60_050.0 + i as f64 * 740.0;
+            csv.push_str(&format!(
+                "Luffy.exe,32356,0x2085EA7E5E0,DXGI,0,512,0,Composed: Flip,Application,{ct:.4},40.91,40.69,0.22,10.0,40.85,40.83,0.02,NA,NA,NA,NA,NA,NA,NA\n"
+            ));
+        }
+        // Dense world [90..120s]: 40 frames at 40.86ms (~24.5 FPS), Hardware Composed: Independent Flip
+        for i in 0..40 {
+            let ct = 90_050.0 + i as f64 * 740.0;
+            csv.push_str(&format!(
+                "Luffy.exe,32356,0x2085EA7E5E0,DXGI,0,512,1,Hardware Composed: Independent Flip,Application,{ct:.4},40.86,40.61,0.25,10.0,40.6,40.55,0.05,50.0,40.86,NA,{ct:.4},NA,NA,NA\n"
+            ));
+        }
+        std::fs::write(&csv_path, csv).unwrap();
+        std::fs::write(
+            &markers_path,
+            r#"{"instrumented":false,"warning":"Test uninstrumented warning","markers":[{"elapsedSec":0,"source":"guided_benchmark","state":"walking","tsMs":1797484086059},{"elapsedSec":30,"source":"guided_benchmark","state":"driving","tsMs":1797484116059},{"elapsedSec":60,"source":"guided_benchmark","state":"combat","tsMs":1797484146059},{"elapsedSec":90,"source":"guided_benchmark","state":"dense_world","tsMs":1797484176059}]}"#,
+        )
+        .unwrap();
+
+        let bundle = load_markers_bundle(&markers_path).unwrap();
+        let mut rep = parse_presentmon_csv(&csv_path, &bundle.markers, None).unwrap();
+        apply_instrumentation_warning(&mut rep, &bundle, None);
+        let _ = std::fs::remove_file(&csv_path);
+        let _ = std::fs::remove_file(&markers_path);
+
+        let pmv = rep.presentmon_validation.as_ref().unwrap();
+        assert_eq!(pmv.selected_process.as_deref(), Some("Luffy.exe"));
+        assert_eq!(pmv.selected_swapchain.as_deref(), Some("0x2085EA7E5E0"));
+        // Must preserve uninstrumented warning and refuse silent Pass
+        assert_eq!(rep.status, TestStatus::Unverified);
+        assert!(pmv.warnings.iter().any(|w| w.contains("Test uninstrumented warning")));
+
+        let by_cat = |name: &str| rep.categories.iter().find(|c| c.category == name).unwrap();
+        assert_eq!(by_cat("walking").sample_count, 40);
+        assert_eq!(by_cat("driving").sample_count, 40);
+        assert_eq!(by_cat("combat").sample_count, 40);
+        assert_eq!(by_cat("dense_world").sample_count, 40);
+        assert!((by_cat("walking").rendered_fps.unwrap() - 29.64).abs() < 0.1);
+        assert!((by_cat("combat").rendered_fps.unwrap() - 24.44).abs() < 0.1);
+        // 100% Composed: Flip NA slice must report Displayed FPS as None (Unverified)
+        assert!(by_cat("combat").displayed_fps.is_none());
+        // Driving 46169.8ms boundary gap must have been excluded, leaving ~27.5 FPS displayed instead of <2 FPS!
+        assert!(by_cat("driving").displayed_fps.unwrap() > 25.0);
+    }
+
+    #[test]
+    fn parses_captured_local_presentmon_csv_if_present() {
+        let Some(appdata) = std::env::var_os("APPDATA") else { return };
+        let cap_dir = Path::new(&appdata).join("app.luffy.launcher/validator-reports/capture-1797484086");
+        let csv_path = cap_dir.join("presentmon.csv");
+        let markers_path = cap_dir.join("markers.json");
+        if !csv_path.is_file() || !markers_path.is_file() {
+            return;
+        }
+        let bundle = load_markers_bundle(&markers_path).unwrap();
+        let mut rep = parse_presentmon_csv(&csv_path, &bundle.markers, None).unwrap();
+        apply_instrumentation_warning(&mut rep, &bundle, None);
+        let pmv = rep.presentmon_validation.as_ref().unwrap();
+        assert_eq!(pmv.selected_process.as_deref(), Some("Luffy.exe"));
+        assert_eq!(pmv.selected_swapchain.as_deref(), Some("0x2085EA7E5E0"));
+        assert_eq!(rep.status, TestStatus::Unverified);
+        let by_cat = |name: &str| rep.categories.iter().find(|c| c.category == name).unwrap();
+        let sum_samples = by_cat("walking").sample_count
+            + by_cat("driving").sample_count
+            + by_cat("combat").sample_count
+            + by_cat("dense_world").sample_count;
+        assert_eq!(sum_samples, 3150);
+        // Real markers.json timestamps have ~39ms sleep jitter at 30.039s
+        assert!(by_cat("walking").sample_count >= 890);
+        assert!(by_cat("driving").sample_count >= 820);
+        assert!(by_cat("combat").sample_count >= 730);
+        assert!(by_cat("dense_world").sample_count >= 695);
+        assert!((by_cat("walking").rendered_fps.unwrap() - 29.6).abs() < 0.2);
+        assert!((by_cat("driving").rendered_fps.unwrap() - 27.6).abs() < 0.2);
+        assert!((by_cat("combat").rendered_fps.unwrap() - 24.4).abs() < 0.2);
+        assert!((by_cat("dense_world").rendered_fps.unwrap() - 24.5).abs() < 0.2);
+    }
+
+    #[test]
+    fn parses_presentmon_v1_seconds_and_ms_between_display_change() {
+        let csv_path = std::env::temp_dir().join(format!("luffy_pmon_v1_{}.csv", std::process::id()));
+        let mut csv = String::from(
+            "Application,ProcessID,SwapChainAddress,TimeInSeconds,MsBetweenPresents,MsBetweenDisplayChange,MsUntilDisplayed,Dropped\n",
+        );
+        for i in 0..35 {
+            let t = i as f64 * 0.0333;
+            csv.push_str(&format!("Luffy.exe,100,0xABCD,{t:.4},33.33,33.33,12.0,0\n"));
+        }
+        std::fs::write(&csv_path, csv).unwrap();
+        let rep = parse_presentmon_csv(&csv_path, &[], None).unwrap();
+        let _ = std::fs::remove_file(&csv_path);
+        let pmv = rep.presentmon_validation.unwrap();
+        assert_eq!(pmv.schema_version, "PresentMon v1");
+        assert!((rep.rendered_fps.unwrap() - 30.0).abs() < 0.1);
+        assert!((rep.displayed_fps.unwrap() - 30.0).abs() < 0.1);
     }
 }

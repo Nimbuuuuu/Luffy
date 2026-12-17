@@ -393,7 +393,8 @@ async fn validator_auto_discover(
     config: Config,
 ) -> Reply<serde_json::Value> {
     let base = state.base.clone();
-    async_runtime::spawn_blocking(move || reply(validator::auto_discover(&base, &config)))
+    let runner = state.runner.clone();
+    async_runtime::spawn_blocking(move || reply(validator::auto_discover(&base, &config, &runner)))
         .await
         .map_err(|e| e.to_string())?
 }
