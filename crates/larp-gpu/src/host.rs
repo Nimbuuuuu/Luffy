@@ -15701,6 +15701,13 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+            let anomaly = crate::capture::record_anomaly_probe(
+                &self.device,
+                list,
+                texture,
+                frame,
+                FINISHED.load(Ordering::Acquire),
+            );
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
@@ -15721,6 +15728,9 @@ impl Host {
                     0
                 }
             };
+            if let Some(anomaly) = anomaly {
+                crate::capture::commit_anomaly_probe(anomaly, flown);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {

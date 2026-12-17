@@ -142,7 +142,7 @@ pub fn render_pools_ready(width: u32, height: u32) {
     if BUDGETED_OUTPUT.set((width, height)).is_ok()
         && TAKEN.load(Relaxed) == NOT_TAKEN && SIZES.load(Relaxed) == 0
         && RESET_REQUEST.load(Relaxed) != 0
-        && let Some(scale) = dlss_mip_scale(selection(), None)
+        && let Some(scale) = upscaler_mip_scale(selection(), None)
     {
         crate::mip_bias::set_scale(Some(scale));
     }
@@ -217,7 +217,7 @@ pub fn ask_scale(scale: f64) {
 pub fn reset_hooked(request: usize) {
     RESET_REQUEST.store(request, Relaxed);
     // Both upscaler hooks are installed and the title has not started.
-    if let Some(scale) = dlss_mip_scale(selection(), None) {
+    if let Some(scale) = upscaler_mip_scale(selection(), None) {
         crate::mip_bias::set_scale(Some(scale));
     }
 }
@@ -314,11 +314,10 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
-// Tequila 94e3ef8: the first samplers can precede the first dispatch.
-// Use only the selected, available DLSS backend and replace the provisional
-// scale as soon as the title sizes its targets (including tile rounding).
-fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
-    (upscaler_of(selected) == DLSS)
+// Use the active external upscaler (`DLSS`/`FSR`/`XeSS`) so initial sampler creation
+// before the first dispatch sees the render/output ratio immediately.
+fn upscaler_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
+    (upscaler_of(selected) != OWN)
         .then(|| measured.unwrap_or_else(|| f32::from_bits(selected as u32)))
         .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
 }
@@ -374,7 +373,7 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let render = scaled_size(width, height, scale, upscaler_of(selected));
     // The size hook can be installed even if the mode hook failed.
     if width > 0 && render.0 > 0 && NOT_USED.get().is_none()
-        && let Some(scale) = dlss_mip_scale(selected, Some(render.0 as f32 / width as f32))
+        && let Some(scale) = upscaler_mip_scale(selected, Some(render.0 as f32 / width as f32))
     {
         crate::mip_bias::set_scale(Some(scale));
     }
@@ -2096,18 +2095,18 @@ mod tests {
     }
 
     #[test]
-    fn early_mip_scale_tracks_only_dlss_then_uses_the_aligned_width() {
+    fn early_mip_scale_tracks_active_upscalers_then_uses_the_aligned_width() {
         let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
-        assert_eq!(super::dlss_mip_scale(selected(DLSS), None), Some(QUALITY));
         let measured = 848.0 / 1280.0;
-        assert_eq!(super::dlss_mip_scale(selected(DLSS), Some(measured)), Some(measured));
+        for backend in [DLSS, FSR, XESS] {
+            assert_eq!(super::upscaler_mip_scale(selected(backend), None), Some(QUALITY));
+            assert_eq!(super::upscaler_mip_scale(selected(backend), Some(measured)), Some(measured));
+        }
         for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(super::dlss_mip_scale(selected(DLSS), Some(invalid)), None);
+            assert_eq!(super::upscaler_mip_scale(selected(DLSS), Some(invalid)), None);
         }
-        for backend in [OWN, FSR, XESS] {
-            assert_eq!(super::dlss_mip_scale(selected(backend), None), None);
-            assert_eq!(super::dlss_mip_scale(selected(backend), Some(measured)), None);
-        }
+        assert_eq!(super::upscaler_mip_scale(selected(OWN), None), None);
+        assert_eq!(super::upscaler_mip_scale(selected(OWN), Some(measured)), None);
     }
 
     #[test]

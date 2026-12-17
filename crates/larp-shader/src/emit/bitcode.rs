@@ -512,8 +512,9 @@ impl Module {
                         let name = self.funcs[*f as usize].name.as_str();
                         if name == "dx.op.unary.f32" {
                             match args.first().and_then(|&op| self.int_value(op)) {
-                                // 21 = Exp, 23 = Log, 25 = Rsqrt
-                                Some(21 | 23 | 25) => true,
+                                // 14 = Tan, 15 = Acos, 16 = Asin, 21 = Exp, 22 = Frc,
+                                // 23 = Log, 24 = Sqrt, 25 = Rsqrt
+                                Some(14 | 15 | 16 | 21 | 22 | 23 | 24 | 25) => true,
                                 // 6 = FAbs
                                 Some(6) if depth > 0 => {
                                     args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
@@ -524,12 +525,12 @@ impl Module {
                             false
                         }
                     }
-                    Op::Bin(Bin::Sub, a, b)
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, x, y)
                         if depth > 0
-                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && self.f32_value(*a) == Some(0.0) =>
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
                     {
-                        self.may_be_non_finite(*b, depth - 1)
+                        self.may_be_non_finite(*x, depth - 1)
+                            || self.may_be_non_finite(*y, depth - 1)
                     }
                     Op::Select(_, t, f) if depth > 0 => {
                         self.may_be_non_finite(*t, depth - 1)
@@ -586,8 +587,8 @@ impl Module {
                     }
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
                         if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && (self.may_be_non_finite(*a, 2)
-                                || self.may_be_non_finite(*b, 2)) =>
+                            && (self.may_be_non_finite(*a, 3)
+                                || self.may_be_non_finite(*b, 3)) =>
                     {
                         strict[i as usize] = true;
                     }
@@ -1766,5 +1767,36 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn strict_fp_tracks_sqrt_and_three_hop_non_finite_chains() {
+        let mut m = Module::default();
+        m.set_fast_fp(true);
+        let b = m.new_block();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let ptr = m.global("in", f32t, 3);
+        let x = m.load(b, ptr);
+        let un_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let un_fn = m.function("dx.op.unary.f32", un_ty, Some(Attr::ReadNone), false);
+        let op_sqrt = m.i32(24);
+        let root = m.call(b, un_fn, vec![op_sqrt, x]);
+        let one = m.f32(1.0f32.to_bits());
+        let hop1 = m.bin(b, Bin::Mul, root, one);
+        let hop2 = m.bin(b, Bin::Add, hop1, one);
+        let hop3 = m.bin(b, Bin::Mul, hop2, one);
+        let safe = m.bin(b, Bin::Add, x, one);
+        m.store(b, ptr, hop3);
+        m.store(b, ptr, safe);
+        m.terminate(b, Term::Ret);
+
+        let strict = m.strict_fp_insts();
+        for inst in [hop1, hop2, hop3] {
+            let V::Inst(idx) = inst else { panic!("expected inst") };
+            assert!(strict[idx as usize], "expected strict IEEE propagation on sqrt chain");
+        }
+        let V::Inst(safe_idx) = safe else { panic!("expected inst") };
+        assert!(!strict[safe_idx as usize], "unrelated finite arithmetic retains fast_fp");
     }
 }

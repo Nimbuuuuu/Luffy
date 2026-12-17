@@ -72,9 +72,20 @@ pub(crate) fn parse(value: &str) -> Mode {
 }
 
 /// The mode configured by `LARP_MIP_BIAS` at startup.
+///
+/// Defaults to [`Mode::AutoSoft`] (`log2(render / display)`): zero when native
+/// or console-own upscaling (`OWN`) is active, and standard negative LOD bias
+/// when DLSS/FSR/XeSS renders at a lower internal resolution so foliage alpha
+/// cutouts and surface textures avoid coarse-mip blurring. Set `LARP_MIP_BIAS=off`
+/// to disable bias adjustments explicitly.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+    *MODE.get_or_init(|| match std::env::var(SWITCH) {
+        Ok(v) if v.trim().eq_ignore_ascii_case("off") || v.trim() == "0" => Mode::Off,
+        Ok(v) if v.trim().is_empty() => Mode::AutoSoft,
+        Ok(v) => parse(&v),
+        Err(_) => Mode::AutoSoft,
+    })
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
@@ -328,20 +339,21 @@ mod tests {
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
     }
 
-    /// Off (the default) hands the description back as it came.
+    /// Unset defaults to `AutoSoft` (which still evaluates to 0.0 when `render_ratio`
+    /// is unset), while explicit `off` or `0.0` leaves descriptors untouched.
     #[test]
-    fn unset_leaves_the_descriptor_alone() {
-        if mode() != Mode::Off {
-            return; // the environment sets it
-        }
+    fn unset_leaves_native_descriptors_untouched() {
+        set_scale(None);
+        assert_eq!(offset(mode(), render_ratio()), 0.0);
         for d in [
             desc(|w| w[11] = (-0.75f32).to_bits()),
             desc(|w| w[16] = 4),
             desc(|w| w[3] = 0),
         ] {
-            assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
+            if matches!(mode(), Mode::Off | Mode::Auto | Mode::AutoSoft) {
+                assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
+            }
         }
-        assert_eq!(stats().lock().unwrap_or_else(|e| e.into_inner()).total, 0);
     }
 
     #[test]

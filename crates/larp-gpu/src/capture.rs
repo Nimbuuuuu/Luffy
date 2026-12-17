@@ -1669,3 +1669,504 @@ mod packed_bgr_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Opt-in swapchain anomaly diagnostics (Phase 5 / Luffy Inspector).
+// Zero GPU/CPU cost when disabled; when armed, reuses 4 small persistent
+// readback buffers across async presents without per-frame allocation.
+
+const ANOMALY_GRID: u32 = 8;
+const ANOMALY_SLOT_BYTES: u64 = 512;
+const ANOMALY_SAMPLES: usize = (ANOMALY_GRID * ANOMALY_GRID) as usize;
+const ANOMALY_BUF_BYTES: u64 = ANOMALY_SLOT_BYTES * ANOMALY_SAMPLES as u64;
+const ANOMALY_RING_LEN: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnomalyKind {
+    UnexpectedWhiteFrame,
+    UnexpectedBlackFrame,
+    InvalidFloatOutput,
+    VerticalStriping,
+    HorizontalBanding,
+}
+
+impl AnomalyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UnexpectedWhiteFrame => "unexpected_white_frame",
+            Self::UnexpectedBlackFrame => "unexpected_black_frame",
+            Self::InvalidFloatOutput => "invalid_float_output",
+            Self::VerticalStriping => "vertical_striping",
+            Self::HorizontalBanding => "horizontal_banding",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AnomalyReport {
+    pub frame: u64,
+    pub kind: AnomalyKind,
+    pub dxgi_format: i32,
+    pub width: u32,
+    pub height: u32,
+    pub mean_luma: f32,
+    pub max_luma: f32,
+    pub min_luma: f32,
+    pub nan_count: u32,
+    pub inf_count: u32,
+    pub detail: String,
+}
+
+static ANOMALY_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn anomaly_env_on() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var_os("LARP_ANOMALY_PROBE").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+pub fn set_anomaly_probe(enabled: bool) {
+    ANOMALY_ARMED.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+pub fn anomaly_probe_active() -> bool {
+    ANOMALY_ARMED.load(std::sync::atomic::Ordering::Acquire) || anomaly_env_on()
+}
+
+struct ProbeSlot {
+    buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// `0` when idle; otherwise `(frame, format, w, h, flight_id)` of pending readback.
+    pending: Option<(u64, i32, u32, u32, u64)>,
+}
+
+// SAFETY: D3D12 readback resources are free-threaded; slots are guarded by `ANOMALY_STATE`.
+unsafe impl Send for ProbeSlot {}
+
+#[derive(Default)]
+struct AnomalyState {
+    slots: Vec<ProbeSlot>,
+    next_slot: usize,
+    prev_mean_luma: Option<f32>,
+    reports: std::collections::VecDeque<AnomalyReport>,
+    last_warn_frame: Option<u64>,
+}
+
+static ANOMALY_STATE: std::sync::Mutex<Option<AnomalyState>> = std::sync::Mutex::new(None);
+
+pub fn recent_anomalies() -> Vec<AnomalyReport> {
+    let guard = ANOMALY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .map(|s| s.reports.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub(crate) struct RecordedAnomalyProbe {
+    slot_idx: usize,
+    frame: u64,
+    format: i32,
+    width: u32,
+    height: u32,
+}
+
+fn supported_anomaly_format(format: i32) -> bool {
+    matches!(format, 10 | 24 | 27..=29 | 87 | 90..=91)
+}
+
+fn decode_anomaly_sample(format: i32, bytes: &[u8]) -> [f32; 3] {
+    match format {
+        // R16G16B16A16_FLOAT
+        10 if bytes.len() >= 6 => {
+            [0, 1, 2].map(|i| half(u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]])))
+        }
+        // R10G10B10A2_UNORM
+        24 if bytes.len() >= 4 => {
+            let v = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            [
+                (v & 0x3ff) as f32 / 1023.0,
+                ((v >> 10) & 0x3ff) as f32 / 1023.0,
+                ((v >> 20) & 0x3ff) as f32 / 1023.0,
+            ]
+        }
+        // B8G8R8A8 / B8G8R8X8
+        87 | 90..=91 if bytes.len() >= 3 => {
+            [bytes[2] as f32 / 255.0, bytes[1] as f32 / 255.0, bytes[0] as f32 / 255.0]
+        }
+        // R8G8B8A8
+        27..=29 if bytes.len() >= 3 => {
+            [bytes[0] as f32 / 255.0, bytes[1] as f32 / 255.0, bytes[2] as f32 / 255.0]
+        }
+        _ => [0.0; 3],
+    }
+}
+
+pub(crate) fn analyze_anomaly_grid(
+    samples: &[[f32; 3]],
+    frame: u64,
+    format: i32,
+    width: u32,
+    height: u32,
+    prev_mean_luma: Option<f32>,
+) -> Option<AnomalyReport> {
+    if samples.len() != ANOMALY_SAMPLES {
+        return None;
+    }
+    let mut nan_count = 0u32;
+    let mut inf_count = 0u32;
+    let mut lumas = [0.0f32; ANOMALY_SAMPLES];
+    let mut sum_luma = 0.0f32;
+    let mut min_luma = f32::MAX;
+    let mut max_luma = 0.0f32;
+    let mut near_white = 0usize;
+    let mut near_black = 0usize;
+
+    for (i, rgb) in samples.iter().enumerate() {
+        if rgb.iter().any(|c| c.is_nan()) {
+            nan_count += 1;
+            continue;
+        }
+        if rgb.iter().any(|c| c.is_infinite()) {
+            inf_count += 1;
+            continue;
+        }
+        let luma = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0);
+        lumas[i] = luma;
+        sum_luma += luma;
+        min_luma = min_luma.min(luma);
+        max_luma = max_luma.max(luma);
+        if format == 10 {
+            if luma >= 8.0 {
+                near_white += 1;
+            }
+        } else if rgb[0] >= 0.94 && rgb[1] >= 0.94 && rgb[2] >= 0.94 {
+            near_white += 1;
+        }
+        if luma < 0.03 {
+            near_black += 1;
+        }
+    }
+
+    let valid = ANOMALY_SAMPLES as f32 - (nan_count + inf_count) as f32;
+    let mean_luma = if valid > 0.0 { sum_luma / valid } else { 0.0 };
+    if min_luma == f32::MAX {
+        min_luma = 0.0;
+    }
+
+    if nan_count > 0 || inf_count > 0 {
+        return Some(AnomalyReport {
+            frame,
+            kind: AnomalyKind::InvalidFloatOutput,
+            dxgi_format: format,
+            width,
+            height,
+            mean_luma,
+            max_luma,
+            min_luma,
+            nan_count,
+            inf_count,
+            detail: format!("non-finite texels detected in 8x8 swapchain grid (nan={nan_count}, inf={inf_count})"),
+        });
+    }
+
+    if near_white * 100 >= ANOMALY_SAMPLES * 88
+        && (format == 10 || min_luma >= 0.85)
+        && prev_mean_luma.is_none_or(|p| p < 0.78)
+    {
+        return Some(AnomalyReport {
+            frame,
+            kind: AnomalyKind::UnexpectedWhiteFrame,
+            dxgi_format: format,
+            width,
+            height,
+            mean_luma,
+            max_luma,
+            min_luma,
+            nan_count: 0,
+            inf_count: 0,
+            detail: format!("sudden white blowout ({near_white}/{ANOMALY_SAMPLES} near-white, mean={mean_luma:.3})"),
+        });
+    }
+
+    if near_black == ANOMALY_SAMPLES && max_luma < 0.03 {
+        return Some(AnomalyReport {
+            frame,
+            kind: AnomalyKind::UnexpectedBlackFrame,
+            dxgi_format: format,
+            width,
+            height,
+            mean_luma,
+            max_luma,
+            min_luma,
+            nan_count: 0,
+            inf_count: 0,
+            detail: format!("all {ANOMALY_SAMPLES} swapchain probe samples near black (max_luma={max_luma:.4})"),
+        });
+    }
+
+    let g = ANOMALY_GRID as usize;
+    let mut col_means = [0.0f32; ANOMALY_GRID as usize];
+    let mut row_means = [0.0f32; ANOMALY_GRID as usize];
+    for y in 0..g {
+        for x in 0..g {
+            let l = lumas[y * g + x];
+            col_means[x] += l;
+            row_means[y] += l;
+        }
+    }
+    for m in &mut col_means {
+        *m /= g as f32;
+    }
+    for m in &mut row_means {
+        *m /= g as f32;
+    }
+
+    let col_alt_steps = col_means.windows(2).filter(|w| (w[0] - w[1]).abs() > 0.22).count();
+    let row_span = row_means.iter().copied().fold(f32::MIN, f32::max)
+        - row_means.iter().copied().fold(f32::MAX, f32::min);
+    if col_alt_steps >= g / 2 && row_span < 0.12 {
+        return Some(AnomalyReport {
+            frame,
+            kind: AnomalyKind::VerticalStriping,
+            dxgi_format: format,
+            width,
+            height,
+            mean_luma,
+            max_luma,
+            min_luma,
+            nan_count: 0,
+            inf_count: 0,
+            detail: format!("periodic vertical striping across {col_alt_steps}/{} column transitions", g - 1),
+        });
+    }
+
+    let row_alt_steps = row_means.windows(2).filter(|w| (w[0] - w[1]).abs() > 0.22).count();
+    let col_span = col_means.iter().copied().fold(f32::MIN, f32::max)
+        - col_means.iter().copied().fold(f32::MAX, f32::min);
+    if row_alt_steps >= g / 2 && col_span < 0.12 {
+        return Some(AnomalyReport {
+            frame,
+            kind: AnomalyKind::HorizontalBanding,
+            dxgi_format: format,
+            width,
+            height,
+            mean_luma,
+            max_luma,
+            min_luma,
+            nan_count: 0,
+            inf_count: 0,
+            detail: format!("periodic horizontal banding across {row_alt_steps}/{} row transitions", g - 1),
+        });
+    }
+
+    None
+}
+
+fn evaluate_anomaly_slot(slot: &ProbeSlot, prev_mean: Option<f32>) -> (Option<AnomalyReport>, Option<f32>) {
+    let Some((frame, format, width, height, _)) = slot.pending else {
+        return (None, prev_mean);
+    };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: caller ensured this slot's GPU copy fence has completed.
+    unsafe {
+        if slot.buffer.Map(0, None, Some(&mut data)).is_err() {
+            return (None, prev_mean);
+        }
+        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), ANOMALY_BUF_BYTES as usize);
+        let samples: Vec<[f32; 3]> = bytes
+            .chunks_exact(ANOMALY_SLOT_BYTES as usize)
+            .take(ANOMALY_SAMPLES)
+            .map(|px| decode_anomaly_sample(format, px))
+            .collect();
+        slot.buffer.Unmap(0, None);
+        let finite_lumas: Vec<f32> = samples
+            .iter()
+            .filter(|rgb| rgb.iter().all(|c| c.is_finite()))
+            .map(|rgb| (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0))
+            .collect();
+        let next_mean = (!finite_lumas.is_empty())
+            .then(|| finite_lumas.iter().sum::<f32>() / finite_lumas.len() as f32)
+            .or(prev_mean);
+        let report = analyze_anomaly_grid(&samples, frame, format, width, height, prev_mean);
+        (report, next_mean)
+    }
+}
+
+pub(crate) fn record_anomaly_probe(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    frame: u64,
+    finished_flight: u64,
+) -> Option<RecordedAnomalyProbe> {
+    if !anomaly_probe_active() {
+        return None;
+    }
+    // SAFETY: live texture descriptor query.
+    let d = unsafe { texture.GetDesc() };
+    let fmt = d.Format.0;
+    if !supported_anomaly_format(fmt) || d.Width == 0 || d.Height == 0 {
+        return None;
+    }
+    let mut guard = ANOMALY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(AnomalyState::default);
+
+    // Harvest any completed pending slot first.
+    for slot in &mut state.slots {
+        if let Some((_, _, _, _, flight)) = slot.pending
+            && flight <= finished_flight
+        {
+            let (report, next_mean) = evaluate_anomaly_slot(slot, state.prev_mean_luma);
+            state.prev_mean_luma = next_mean;
+            slot.pending = None;
+            if let Some(report) = report {
+                if state.last_warn_frame.is_none_or(|f| report.frame >= f + 60) {
+                    state.last_warn_frame = Some(report.frame);
+                    tracing::warn!(
+                        frame = report.frame,
+                        anomaly = report.kind.label(),
+                        format = report.dxgi_format,
+                        size = format_args!("{}x{}", report.width, report.height),
+                        mean_luma = report.mean_luma,
+                        nan = report.nan_count,
+                        inf = report.inf_count,
+                        detail = %report.detail,
+                        "luffy anomaly probe: swapchain rendering anomaly detected"
+                    );
+                }
+                if state.reports.len() >= 32 {
+                    state.reports.pop_front();
+                }
+                state.reports.push_back(report);
+            }
+        }
+    }
+
+    let slot_idx = if let Some(idx) = state.slots.iter().position(|s| s.pending.is_none()) {
+        idx
+    } else if state.slots.len() < ANOMALY_RING_LEN {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: ANOMALY_BUF_BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: creating a reusable 32 KiB readback buffer on a live device.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+                .ok()?;
+        }
+        let buffer = buffer?;
+        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+        state.slots.push(ProbeSlot { buffer, pending: None });
+        state.slots.len() - 1
+    } else {
+        let idx = state.next_slot % ANOMALY_RING_LEN;
+        state.next_slot = idx + 1;
+        if state.slots[idx].pending.is_some() {
+            return None;
+        }
+        idx
+    };
+
+    let buffer = &state.slots[slot_idx].buffer;
+    // SAFETY: open command list and live swapchain source texture in COPY_SOURCE state.
+    unsafe {
+        for i in 0..ANOMALY_SAMPLES as u32 {
+            let gx = i % ANOMALY_GRID;
+            let gy = i / ANOMALY_GRID;
+            let x = ((2 * gx + 1) * d.Width as u32 / (2 * ANOMALY_GRID)).min((d.Width as u32).saturating_sub(1));
+            let y = ((2 * gy + 1) * d.Height / (2 * ANOMALY_GRID)).min(d.Height.saturating_sub(1));
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: ANOMALY_SLOT_BYTES * u64::from(i),
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: d.Format,
+                            Width: 1,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let pixel = D3D12_BOX { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
+        }
+    }
+    Some(RecordedAnomalyProbe {
+        slot_idx,
+        frame,
+        format: fmt,
+        width: d.Width as u32,
+        height: d.Height,
+    })
+}
+
+pub(crate) fn commit_anomaly_probe(recorded: RecordedAnomalyProbe, flight_id: u64) {
+    let mut guard = ANOMALY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = guard.as_mut()
+        && let Some(slot) = state.slots.get_mut(recorded.slot_idx)
+    {
+        slot.pending = Some((recorded.frame, recorded.format, recorded.width, recorded.height, flight_id));
+    }
+}
+
+#[cfg(test)]
+mod anomaly_tests {
+    use super::{ANOMALY_SAMPLES, AnomalyKind, analyze_anomaly_grid};
+
+    #[test]
+    fn detects_white_black_nan_striping_and_banding_anomalies() {
+        let normal: Vec<[f32; 3]> = (0..ANOMALY_SAMPLES)
+            .map(|i| {
+                let x = (i % 8) as f32 / 8.0;
+                let y = (i / 8) as f32 / 8.0;
+                [0.2 + 0.3 * x, 0.25 + 0.25 * y, 0.3, ]
+            })
+            .collect();
+        assert!(analyze_anomaly_grid(&normal, 10, 87, 1920, 1080, Some(0.35)).is_none());
+
+        let white = vec![[0.98, 0.99, 0.98]; ANOMALY_SAMPLES];
+        let rep = analyze_anomaly_grid(&white, 11, 87, 1920, 1080, Some(0.35)).unwrap();
+        assert_eq!(rep.kind, AnomalyKind::UnexpectedWhiteFrame);
+
+        let black = vec![[0.0, 0.01, 0.0]; ANOMALY_SAMPLES];
+        let rep = analyze_anomaly_grid(&black, 12, 87, 1920, 1080, Some(0.35)).unwrap();
+        assert_eq!(rep.kind, AnomalyKind::UnexpectedBlackFrame);
+
+        let mut hdr_nan = normal.clone();
+        hdr_nan[17] = [f32::NAN, 0.5, 0.5];
+        hdr_nan[20] = [f32::INFINITY, 0.5, 0.5];
+        let rep = analyze_anomaly_grid(&hdr_nan, 13, 10, 1920, 1080, Some(0.35)).unwrap();
+        assert_eq!(rep.kind, AnomalyKind::InvalidFloatOutput);
+        assert_eq!((rep.nan_count, rep.inf_count), (1, 1));
+
+        let stripes: Vec<[f32; 3]> = (0..ANOMALY_SAMPLES)
+            .map(|i| if (i % 8) % 2 == 0 { [0.9, 0.1, 0.9] } else { [0.1, 0.1, 0.1] })
+            .collect();
+        let rep = analyze_anomaly_grid(&stripes, 14, 87, 1920, 1080, Some(0.35)).unwrap();
+        assert_eq!(rep.kind, AnomalyKind::VerticalStriping);
+
+        let bands: Vec<[f32; 3]> = (0..ANOMALY_SAMPLES)
+            .map(|i| if (i / 8) % 2 == 0 { [0.85, 0.85, 0.85] } else { [0.1, 0.1, 0.1] })
+            .collect();
+        let rep = analyze_anomaly_grid(&bands, 15, 87, 1920, 1080, Some(0.35)).unwrap();
+        assert_eq!(rep.kind, AnomalyKind::HorizontalBanding);
+    }
+}
