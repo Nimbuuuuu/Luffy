@@ -114,7 +114,22 @@ pub(crate) fn take_aim_presses() -> u32 {
 }
 
 /// Forgets every button: the focus is gone, so no button-up is coming.
-pub(crate) fn forget_buttons() {
+pub(crate) fn inspector_claims_vk(vk: u8) -> bool {
+    if !larp_gpu::inspector::enabled() {
+        return false;
+    }
+    // SAFETY: plain key state query.
+    let (ctrl, shift, alt) = unsafe {
+        (
+            GetAsyncKeyState(0x11) < 0,
+            GetAsyncKeyState(0x10) < 0,
+            GetAsyncKeyState(0x12) < 0,
+        )
+    };
+    larp_gpu::inspector::match_hotkey(vk, ctrl, shift, alt).is_some()
+}
+
+fn forget_buttons() {
     LATCHED.clear();
 }
 
@@ -2721,7 +2736,10 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                         }
                         tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
                     }
-                    0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
+                    0x77 /* VK_F8 */
+                        if crate::vehicle::auto_center_hook_active()
+                            && !inspector_claims_vk(wparam as u8) =>
+                    {
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
                     }

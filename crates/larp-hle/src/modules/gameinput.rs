@@ -377,6 +377,79 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
+/// Luffy Inspector hotkeys (`Ctrl+Shift+F8..F11` by default, configurable via
+/// `LARP_INSPECTOR_HOTKEYS`). Evaluates before `record_keys`/`perf_key`/`menu_input`
+/// so handled Inspector chords never collide with `passrec`, the perf overlay, or the menu.
+fn inspector_keys(pad: PadState, mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    if !larp_gpu::inspector::enabled() {
+        return keys;
+    }
+    static HELD_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static PREV_PAD_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    let prev_buttons = PREV_PAD_BUTTONS.swap(pad.buttons, Ordering::Relaxed);
+    let newly_pressed_pad = pad.buttons & !prev_buttons;
+    if newly_pressed_pad != 0 {
+        larp_gpu::inspector::record_input(
+            "gamepad",
+            format!("PAD_{newly_pressed_pad:#06x}"),
+            "button_down".to_owned(),
+        );
+    }
+
+    let cfg = larp_gpu::inspector::hotkey_config();
+    let mut mask = HELD_MASK.load(Ordering::Relaxed);
+    let triggered = match_and_consume_inspector_keys(&cfg, &mut mask, &mut keys);
+    HELD_MASK.store(mask, Ordering::Relaxed);
+    for action in triggered {
+        larp_gpu::inspector::trigger_hotkey_action(action);
+    }
+    keys
+}
+
+fn is_modifier_vk(vk: u8) -> bool {
+    matches!(vk, 0x10..=0x12 | 0xA0..=0xA5)
+}
+
+fn match_and_consume_inspector_keys(
+    cfg: &larp_gpu::inspector::HotkeyConfig,
+    prev_mask: &mut u8,
+    keys: &mut Vec<KeyState>,
+) -> Vec<larp_gpu::inspector::InspectorAction> {
+    use larp_gpu::inspector::InspectorAction;
+    let has = |targets: &[u8]| keys.iter().any(|k| targets.contains(&k.virtual_key));
+    let ctrl = has(&[0x11, 0xA2, 0xA3]);
+    let shift = has(&[0x10, 0xA0, 0xA1]);
+    let alt = has(&[0x12, 0xA4, 0xA5]);
+
+    let mut now_mask = 0u8;
+    let mut triggered = Vec::new();
+    let mut consumed_vks = [false; 256];
+
+    for k in keys.iter() {
+        let vk = k.virtual_key;
+        if is_modifier_vk(vk) {
+            continue;
+        }
+        if let Some(action) = cfg.match_key(vk, ctrl, shift, alt) {
+            let bit = match action {
+                InspectorAction::CaptureBug => 1 << 0,
+                InspectorAction::ToggleRecording => 1 << 1,
+                InspectorAction::MarkScene => 1 << 2,
+                InspectorAction::ExportBundle => 1 << 3,
+            };
+            now_mask |= bit;
+            consumed_vks[usize::from(vk)] = true;
+            if (*prev_mask & bit) == 0 {
+                triggered.push(action);
+            }
+        }
+    }
+    *prev_mask = now_mask;
+    keys.retain(|k| !consumed_vks[usize::from(k.virtual_key)]);
+    triggered
+}
+
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
 /// press shows or hides the panel. The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
@@ -1612,9 +1685,10 @@ impl Hub {
             }
         }
         stats::host_pads(&pads, now());
+        let host_pad = joined_input(mode, &pads, hid_ps_pad);
+        let keys = inspector_keys(host_pad, keys);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let host_pad = joined_input(mode, &pads, hid_ps_pad);
         let (pad, keys) = menu_input(host_pad, perf_key(keys));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
@@ -2617,5 +2691,45 @@ mod extended_scan_tests {
         ] {
             assert_eq!(extended_scan_code(vk, raw), raw, "vk {vk:#x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod inspector_hotkey_tests {
+    use super::match_and_consume_inspector_keys;
+    use super::KeyState;
+    use larp_gpu::inspector::{HotkeyConfig, InspectorAction};
+
+    fn key(vk: u8) -> KeyState {
+        KeyState { virtual_key: vk, ..Default::default() }
+    }
+
+    #[test]
+    fn default_chords_do_not_swallow_bare_runtime_f_keys() {
+        let cfg = HotkeyConfig::default();
+        let mut mask = 0u8;
+        let mut keys = vec![key(0x77), key(0x78), key(0x79)];
+        let actions = match_and_consume_inspector_keys(&cfg, &mut mask, &mut keys);
+        assert!(actions.is_empty());
+        assert_eq!(mask, 0);
+        // Bare F8, F9, F10 stay intact for passrec / perf / settings menu.
+        assert_eq!(keys.len(), 3);
+    }
+
+    #[test]
+    fn ctrl_shift_chords_edge_trigger_once_and_consume_function_key() {
+        let cfg = HotkeyConfig::default();
+        let mut mask = 0u8;
+        // First poll with Ctrl + Shift + F8
+        let mut keys = vec![key(0xA2), key(0xA0), key(0x77)];
+        let a1 = match_and_consume_inspector_keys(&cfg, &mut mask, &mut keys);
+        assert_eq!(a1, vec![InspectorAction::CaptureBug]);
+        // F8 removed so passrec/vehicle hook will not also trigger; modifiers preserved.
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![0xA2, 0xA0]);
+
+        // Held second poll must not retrigger.
+        let mut keys2 = vec![key(0xA2), key(0xA0), key(0x77)];
+        let a2 = match_and_consume_inspector_keys(&cfg, &mut mask, &mut keys2);
+        assert!(a2.is_empty());
     }
 }
