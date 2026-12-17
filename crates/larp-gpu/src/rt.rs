@@ -3040,7 +3040,7 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MinimizeMode {
     Off,
     Auto,
@@ -3049,9 +3049,9 @@ enum MinimizeMode {
 
 fn minimize_mode_for(raw: Option<&str>) -> MinimizeMode {
     match raw.map(str::trim) {
-        Some("0" | "off" | "OFF" | "false") => MinimizeMode::Off,
         Some("1" | "on" | "ON" | "all") => MinimizeMode::On,
-        _ => MinimizeMode::Auto,
+        Some("auto" | "AUTO") => MinimizeMode::Auto,
+        _ => MinimizeMode::Off,
     }
 }
 
@@ -3108,8 +3108,12 @@ mod build_flags_tests {
         let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
         let minimize = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
 
-        // Static BLAS on tight < 9 GiB VRAM gets MINIMIZE_MEMORY.
+        // Static BLAS on tight < 9 GiB VRAM skips MINIMIZE_MEMORY in Off mode by default
+        // (preserving traversal performance); Auto and On modes apply MINIMIZE_MEMORY.
         assert_eq!(minimize_memory_flags_for(false, ALLOW_COMPACTION, true, MinimizeMode::Auto), ALLOW_COMPACTION | minimize);
+        assert_eq!(minimize_mode_for(None), MinimizeMode::Off);
+        assert_eq!(minimize_mode_for(Some("auto")), MinimizeMode::Auto);
+        assert_eq!(minimize_mode_for(Some("1")), MinimizeMode::On);
         // TLAS and cards with >= 9 GiB stay unchanged in Auto mode.
         assert_eq!(minimize_memory_flags_for(true, ALLOW_COMPACTION, true, MinimizeMode::Auto), ALLOW_COMPACTION);
         assert_eq!(minimize_memory_flags_for(false, ALLOW_COMPACTION, false, MinimizeMode::Auto), ALLOW_COMPACTION);

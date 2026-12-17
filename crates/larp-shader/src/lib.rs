@@ -115,4 +115,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PLAIN_INTS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SSR_PREPASS_FORM",
+    "LARP_WAVE32_LANE_NUMBER",
 ];

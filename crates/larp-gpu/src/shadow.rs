@@ -2163,15 +2163,11 @@ fn mapped_window_idle_for(
 
 fn demote_plan(figures: crate::cardmem::Figures, card_bytes: u64, card_cap: u64) -> Option<(u64, u64, u64)> {
     let over_cap = card_bytes.saturating_sub(card_cap);
-    let soft_target = figures
-        .budget
-        .saturating_sub(crate::cardmem::small_card_margin(figures.budget))
-        .min(figures.target());
     if figures.over_budget() {
-        let excess = figures.used.saturating_sub(soft_target).min(DEMOTE_OVER_BUDGET_PER_FRAME);
+        let excess = figures.used.saturating_sub(figures.target()).min(DEMOTE_OVER_BUDGET_PER_FRAME);
         Some((excess.max(over_cap).min(DEMOTE_OVER_BUDGET_PER_FRAME), 500, 10))
-    } else if figures.used > soft_target {
-        let excess = figures.used.saturating_sub(soft_target).min(DEMOTE_PER_FRAME);
+    } else if figures.used > figures.target() {
+        let excess = figures.used.saturating_sub(figures.target()).min(DEMOTE_PER_FRAME);
         Some((excess.max(over_cap).min(DEMOTE_PER_FRAME), 1_500, 30))
     } else if over_cap > 0 {
         Some((over_cap.min(DEMOTE_PER_FRAME), 3_000, 60))

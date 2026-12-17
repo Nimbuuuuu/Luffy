@@ -28,3 +28,14 @@ const RETIRED: &[&str] = &[
     // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
     "6697dff15287e544.compute",
 ];
+
+/// Experimental hand-written compute rewrites disabled by default (`LARP_HAND_SHADER_REWRITES=1`
+/// opts back in) so native console translations run with Wave32/SSR/first-lane fixes instead of
+/// `[WaveSize(32)]` GI/material-mask approximations.
+const EXPERIMENTAL_REWRITES: &[&str] = &[
+    "34fb51b8a0312e82.compute",
+    "f0c91b4d2578f5bf.compute",
+    "2dc364df5d3278b8.compute",
+    "940c2635dc1312f4.compute",
+    "1aa247ed3653b616.compute",
+];

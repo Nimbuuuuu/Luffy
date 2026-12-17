@@ -17,7 +17,8 @@ use super::super::host::HostPipeline;
 
 /// Idle duration (ms) before an unused, non-common graphics PSO is eligible
 /// for eviction from in-memory residency (`LARP_PIPELINE_EVICT_MS`, `0` off).
-const DEFAULT_EVICT_IDLE_MS: u64 = 30_000;
+/// Default off (`0`) so revisited street/car PSOs stay loaded during fast travel.
+const DEFAULT_EVICT_IDLE_MS: u64 = 0;
 
 /// Distinct frames a graphics PSO must be drawn in before being promoted to
 /// permanent common residency so core UI/sky/post-process shaders never evict.
@@ -213,7 +214,7 @@ mod tests {
 
     #[test]
     fn evict_idle_ms_parsing_respects_disable_and_clamps() {
-        assert_eq!(parse_evict_idle_ms(None), 30_000);
+        assert_eq!(parse_evict_idle_ms(None), 0);
         assert_eq!(parse_evict_idle_ms(Some("0")), 0);
         assert_eq!(parse_evict_idle_ms(Some(" off ")), 0);
         assert_eq!(parse_evict_idle_ms(Some("1000")), 5_000);

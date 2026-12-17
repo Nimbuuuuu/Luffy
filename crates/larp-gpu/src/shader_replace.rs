@@ -379,9 +379,22 @@ fn folder() -> Result<PathBuf, String> {
 
 include!("retired_shaders.rs");
 
-/// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
+/// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement
+/// or an experimental hand-written compute rewrite gated off by default.
 fn retired(name: &str) -> bool {
-    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+    let matches_prefix = |list: &[&str]| {
+        list.iter()
+            .any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+    };
+    if matches_prefix(RETIRED) {
+        return true;
+    }
+    !hand_rewrites_enabled() && matches_prefix(EXPERIMENTAL_REWRITES)
+}
+
+fn hand_rewrites_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_HAND_SHADER_REWRITES").is_some_and(|v| v == "1"))
 }
 
 fn read(dir: &Path) -> Result<Replacements, String> {
@@ -1157,6 +1170,8 @@ mod tests {
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
+        assert!(retired("34fb51b8a0312e82.compute.dxil"));
+        assert!(retired("f0c91b4d2578f5bf.compute.dxil"));
     }
 
     #[test]

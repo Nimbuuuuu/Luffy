@@ -882,7 +882,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostLease<'_>> {
         // pipeline (`draw::State::quad_pipeline`) while workers finish building
         // them (#1640), eliminating multi-second title-thread stalls.
         let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
-        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
+        if !skip_quad && (wait_all_graphics() || !p.is_async_geometry() || !geometry_goes_ahead()) {
             wait_for(p, frame);
         }
     } else {
@@ -894,11 +894,25 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostLease<'_>> {
     p.lease(frame)
 }
 
-/// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
-/// geometry and shadow PSOs (useful for deterministic benchmarks or debugging).
+/// `LARP_WAIT_PIPELINES=1` forces waiting on every non-quad pipeline even
+/// when lazy pipeline compilation is active.
 fn wait_all_graphics() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_WAIT_PIPELINES").is_some_and(|v| v == "1"))
+}
+
+/// `LARP_PIPELINE_GEOMETRY_AHEAD=1` allows draws of unseen depth-tested world/car
+/// geometry to drop while their PSO builds. Off by default (adapted from Kelvaroq
+/// `geometry_goes_on`) so fast driving never flashes black roads or vanishes vehicles.
+fn geometry_goes_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_PIPELINE_GEOMETRY_AHEAD").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pipelines: depth-tested geometry draws proceed without unready PSOs (LARP_PIPELINE_GEOMETRY_AHEAD=1)");
+        }
+        on
+    })
 }
 
 /// `LARP_QUAD_VARIANT_WAIT=1` restores synchronous waiting on non-lasting quad

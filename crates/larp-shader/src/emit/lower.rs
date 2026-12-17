@@ -12160,7 +12160,7 @@ impl<'a> Lower<'a> {
                 let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
-                    if !self.all_lanes(self.cur_ir) {
+                    if !self.all_lanes(self.cur_ir) && !super::by_hash::current_lowering().exact_first_lane {
                         // shortcut: this takes the host wave's own first lane, exact when
                         // the value is the same in every lane of the console wave (the
                         // ray-tracing builder's scans read a sum of scalars this way, inside
@@ -13345,6 +13345,25 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
+                // On Wave32 lowering when the host runs 32-lane waves natively without
+                // lane pairing, `v_mbcnt(..., -1, src1)` queries the thread's lane within
+                // its 32-lane wave (`lane & 31`, adapted from Kelvaroq `wave32_lane`).
+                static WAVE32_LANE_NUMBER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let wave32_lane_on = *WAVE32_LANE_NUMBER.get_or_init(|| {
+                    std::env::var_os("LARP_WAVE32_LANE_NUMBER")
+                        .is_none_or(|v| v.to_str().map(str::trim) != Some("0"))
+                });
+                let lane = if self.wave() == 32
+                    && self.s.mesh.is_none()
+                    && !host_uses_wave32()
+                    && self.s.m.int_value(a).is_some_and(|m| m as u32 == u32::MAX)
+                    && wave32_lane_on
+                {
+                    let k31 = k(self, 31);
+                    self.s.m.bin(c, Bin::And, lane, k31)
+                } else {
+                    lane
+                };
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
