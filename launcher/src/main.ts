@@ -111,6 +111,7 @@ import {
   onValidatorStatusEvent,
   renderValidator,
 } from './validator'
+import { renderVision, runVision } from './vision'
 import './theme.css'
 import './style.css'
 import './shell.css'
@@ -125,6 +126,7 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
   { id: 'Console', label: 'Console', icon: icons.console },
   { id: 'Validator', label: 'Validator', icon: icons.shieldCheck },
+  { id: 'Vision', label: 'Vision', icon: icons.search },
 ]
 
 const TITLE_CASE: Values = {
@@ -793,6 +795,8 @@ function getTopbarSubtitle(): string {
       return t('{0} lines captured', logLines.length.toLocaleString(getLanguage()))
     case 'Validator':
       return t('Xbox accuracy, DXR, pipelines, memory & frame pacing')
+    case 'Vision':
+      return 'Gameplay captures and local diagnostics'
   }
 }
 
@@ -2722,7 +2726,7 @@ function renderCalibrationPatternHtml(): string {
 }
 
 function renderUpdaterSection(): string {
-  const upd = config.update ?? { channel: 'stable', autoCheck: true, customManifestUrl: '' }
+  const upd = config.update ?? { intervalHours: 6, channel: 'stable', autoCheck: true, customManifestUrl: '' }
   return `
     <div class="adv-section">
       <div class="adv-section-head">
@@ -2730,9 +2734,17 @@ function renderUpdaterSection(): string {
         <div class="z3-profile-grid">
           <button type="button" class="btn sm" data-action="check-update-now">${icons.refresh}<span>${tx('Check for Updates')}</span></button>
           <button type="button" class="btn sm" data-action="verify-install-now">${icons.shieldCheck}<span>${tx('Verify Installation')}</span></button>
+          <button type="button" class="btn sm" data-action="previous-versions">${tx('Previous versions')}</button>
+          ${installHealth && !installHealth.healthy ? `<button type="button" class="btn sm" data-action="repair-update">${tx('Repair installed version')}</button>` : ''}
         </div>
       </div>
       <div class="flat-rows">
+        <div class="setting-row">
+          <label class="setting-label"><input type="checkbox" data-auto-update="1" ${upd.autoCheck ? 'checked' : ''}> ${tx('Check for updates at startup')}</label>
+          <label class="setting-control-cell">${tx('Repeat every (hours)')}
+            <input type="number" class="input" min="1" max="168" data-update-hours="1" value="${upd.intervalHours ?? 6}" ${upd.autoCheck ? '' : 'disabled'}>
+          </label>
+        </div>
         <div class="setting-row">
           <div class="setting-info">
             <span class="setting-label">${tx('Release Channel')}</span>
@@ -3474,6 +3486,9 @@ function renderPane(): void {
     case 'Validator':
       replaceContent(pane, renderValidator(config))
       break
+    case 'Vision':
+      replaceContent(pane, renderVision(process?.active && process.kind === 'play'))
+      break
   }
 
   updateChrome()
@@ -3940,6 +3955,16 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
+function referencePicture(): Values {
+  config.launch.mipBias = boot.defaultLaunch.mipBias
+  config.launch.colorSharpen = boot.defaultLaunch.colorSharpen
+  config.launch.useMfgUnlocker = false
+  return {
+    upscaler: 'off', upscaler_mode: 'default', scaling_mode: 'default',
+    frame_generation: 'off', frame_rate: '30', texture_detail: 'default',
+  }
+}
+
 function applyQuickPerformanceProfile(profile: 'accuracy' | 'smooth' | 'max'): void {
   const nvidia = isNvidiaGpu()
   const writeTitle = (patch: Record<string, string>) => {
@@ -3955,14 +3980,7 @@ function applyQuickPerformanceProfile(profile: 'accuracy' | 'smooth' | 'max'): v
     config.launch.deferLists = '1'
     config.launch.submitAhead = '1'
     config.launch.driverBgThreads = 'low'
-    writeTitle({
-      upscaler: 'off',
-      upscaler_mode: 'default',
-      frame_generation: 'default',
-      frame_rate: '30',
-      texture_detail: 'default',
-      reflex: 'on',
-    })
+    writeTitle({ ...referencePicture(), reflex: 'on' })
     void saveConfig(t('Xbox Accuracy (30 FPS)')).catch(() => undefined)
     void flushSettingWrites(t('Xbox Accuracy (30 FPS)'))
   } else if (profile === 'smooth') {
@@ -4340,6 +4358,12 @@ function flashCopied(button: HTMLButtonElement, ms: number): void {
   copyFeedback.set(button, { html, timer })
 }
 
+function visionAction(action: string): void {
+  void runVision(action, config.paths.larpExe, () => {
+    if (tab === 'Vision') renderPane()
+  }).catch(error => setNotice(error, true))
+}
+
 function selectTab(next: Tab, focus = false): void {
   if (tab !== next) {
     tab = next
@@ -4352,6 +4376,7 @@ function selectTab(next: Tab, focus = false): void {
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
     if (tab === 'Mods') void refreshMods()
+    if (tab === 'Vision') visionAction('status')
     if (tab === 'Validator') {
       void ensureValidatorLoaded(config, () => {
         if (tab === 'Validator') renderPane()
@@ -4538,20 +4563,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await saveConfig(t('Profile imported'))
       break
     }
-    case 'check-update-now': {
-      const upd = config.update ?? { channel: 'stable', autoCheck: true, customManifestUrl: '' }
-      const info = await invoke<UpdateInfo>('check_update', {
-        channel: upd.channel,
-        customManifestUrl: upd.customManifestUrl || null,
-      })
-      updateInfo = info
-      updateDismissed = false
-      drawUpdateUi()
-      setNotice(info.updateAvailable
-        ? t('Update available: v{0} ({1})', info.latestVersion ?? boot.appVersion, info.source ?? 'Local')
-        : t('Up to date: v{0} ({1})', info.currentVersion ?? boot.appVersion, info.source ?? 'Local'))
+    case 'check-update-now':
+      await checkForUpdates(true)
       break
-    }
+    case 'repair-update':
+      await installUpdate(undefined, true)
+      break
     case 'verify-install-now': {
       installHealth = await invoke<InstallHealthReport>('verify_installation', { larpExe: config.paths.larpExe })
       drawSettingsTabContent()
@@ -4807,6 +4824,7 @@ function drawUpdateUi(): void {
         <div class="update-banner-copy">
           <strong>${tx('Luffy v{0} is available', updateInfo.latestVersion)}</strong>
           <small>${tx('Installed v{0}{1}', updateInfo.currentVersion, sizeText)}</small>
+          ${updateInfo.notes ? `<details><summary>${tx('Release notes')}</summary><p style="max-height:9rem;overflow:auto;white-space:pre-wrap">${esc(updateInfo.notes)}</p></details>` : ''}
         </div>
         <div class="update-banner-actions">
           <button type="button" class="btn sm ghost" data-action="dismiss-update">${tx('Later')}</button>
@@ -4816,6 +4834,17 @@ function drawUpdateUi(): void {
         </div>
       </div>`
   }
+}
+
+let updateTimer: number | undefined
+function scheduleUpdateChecks(startup: boolean): void {
+  window.clearInterval(updateTimer)
+  if (config.update?.autoCheck === false) return
+  const check = () => {
+    if (!isBusyProcess()) void checkForUpdates(false)
+  }
+  if (startup) check()
+  updateTimer = window.setInterval(check, (config.update?.intervalHours ?? 6) * 3600000)
 }
 
 async function checkForUpdates(manual: boolean): Promise<void> {
@@ -4828,10 +4857,14 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   updateChecking = true
   drawUpdateUi()
   try {
-    const info = await invoke<UpdateInfo>('check_update')
+    const channel = config.update?.channel ?? 'stable'
+    const customManifestUrl = config.update?.customManifestUrl || null
+    const info = await invoke<UpdateInfo>('check_update', { channel, customManifestUrl, larpExe: config.paths.larpExe })
+    if (channel !== (config.update?.channel ?? 'stable') || customManifestUrl !== (config.update?.customManifestUrl || null)) return
+    if (manual || info.latestVersion !== updateInfo?.latestVersion) updateDismissed = false
     updateInfo = info
     if (info.updateAvailable) {
-      updateDismissed = false
+      if (manual) setNotice(t('Update available: v{0} ({1})', info.latestVersion, info.source ?? 'GitHub'))
     } else if (manual) {
       setNotice(t('Luffy v{0} is up to date.', info.currentVersion))
     }
@@ -4910,7 +4943,7 @@ async function showPreviousVersions(): Promise<void> {
   }
 }
 
-async function installUpdate(version?: string): Promise<void> {
+async function installUpdate(version?: string, repair = false): Promise<void> {
   if (updateInstalling || modsBusy || setupBusy) return
   if (isBusyProcess()) {
     setNotice(t('Stop Luffy before installing an update.'), true)
@@ -4926,7 +4959,7 @@ async function installUpdate(version?: string): Promise<void> {
   updateChrome()
   try {
     await flushPendingWrites()
-    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe, version: version ?? null })
+    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe, version: version ?? null, expectedVersion: updateInfo?.latestVersion ?? null, repair })
   } catch (error) {
     setUpdateEditingLocked(false)
     updateProgress = undefined
@@ -4952,6 +4985,10 @@ function wireEvents(): void {
     if (!button || (updateInstalling && !button.closest('.win-controls'))) return
 
     try {
+      if (button.dataset.vision) {
+        visionAction(button.dataset.vision)
+        return
+      }
       if (typeof handleValidatorClick === 'function' && await handleValidatorClick(
         button,
         config,
@@ -5049,6 +5086,8 @@ function wireEvents(): void {
         } else if (kind === 'option' && (key as string) === 'updateChannel') {
           config.update = config.update ?? { channel: 'stable', autoCheck: true, customManifestUrl: '' }
           config.update.channel = val as 'stable' | 'rc' | 'dev'
+          updateInfo = undefined
+          drawUpdateUi()
           drawSettingsTabContent()
           void saveConfig(t('Update channel saved'))
         } else if (kind === 'theme') {
@@ -5088,16 +5127,11 @@ function wireEvents(): void {
           Object.assign(pendingSettingWrites, patch)
           Object.assign(values, patch)
         }
-        if (p === 'series-s-ref') {
-          config.launch.console = 'series-s'
+        if (p === 'series-s-ref' || p === 'series-x-ref') {
+          config.launch.console = p === 'series-s-ref' ? 'series-s' : 'series-x'
           config.launch.resolution = 'default'
           config.launch.pipelineEvictMs = 0
-          writePatch({ upscaler: 'off', frame_generation: 'default', frame_rate: '30', texture_detail: 'default' })
-        } else if (p === 'series-x-ref') {
-          config.launch.console = 'series-x'
-          config.launch.resolution = 'default'
-          config.launch.pipelineEvictMs = 0
-          writePatch({ upscaler: 'off', frame_generation: 'default', frame_rate: '30', texture_detail: 'default' })
+          writePatch(referencePicture())
         } else if (p === 'accuracy-first') {
           applyQuickPerformanceProfile('accuracy')
           return
@@ -5181,7 +5215,17 @@ function wireEvents(): void {
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
+    } else if ((target.dataset.autoUpdate || target.dataset.updateHours) && target instanceof HTMLInputElement) {
+      const prefs = config.update ??= { channel: 'stable', autoCheck: true, customManifestUrl: '' }
+      if (target.dataset.autoUpdate) prefs.autoCheck = target.checked
+      else if (target.value && target.reportValidity()) prefs.intervalHours = target.valueAsNumber
+      else return
+      scheduleUpdateChecks(false)
+      drawSettingsTabContent()
+      void saveConfig(t('Update settings saved'))
     } else if (target.dataset.updateUrl) {
+      updateInfo = undefined
+      drawUpdateUi()
       config.update = config.update ?? { channel: 'stable', autoCheck: true, customManifestUrl: '' }
       config.update.customManifestUrl = target.value.trim()
       void saveConfig(t('Update provider saved'))
@@ -5644,6 +5688,7 @@ async function main(): Promise<void> {
     listen<ProcessStatus>('process-status', ({ payload }) => {
       const wasActive = !!process?.active
       process = payload
+      if (tab === 'Vision' && wasActive !== process.active) visionAction('status')
       if (tab === 'Mods' && wasActive !== process.active) renderPane()
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
       if (!process.active) {
@@ -5734,8 +5779,10 @@ async function main(): Promise<void> {
   }
   drawUpdateUi()
 
+  scheduleUpdateChecks(true)
   // Keep the Play checklist visible while recommendations load in the background.
   void refreshSetup()
+  if (tab === 'Vision') visionAction('status')
   if (tab === 'Validator') {
     void ensureValidatorLoaded(config, () => {
       if (tab === 'Validator') renderPane()

@@ -352,6 +352,7 @@ impl Default for SavedProfile {
 pub struct UpdatePreferences {
     pub channel: String,
     pub auto_check: bool,
+    pub interval_hours: u16,
     pub custom_manifest_url: String,
 }
 
@@ -360,6 +361,7 @@ impl Default for UpdatePreferences {
         Self {
             channel: "stable".into(),
             auto_check: true,
+            interval_hours: 6,
             custom_manifest_url: String::new(),
         }
     }
@@ -803,6 +805,10 @@ impl Config {
         ensure!(
             matches!(self.update.channel.as_str(), "stable" | "rc" | "dev"),
             "Choose a supported update channel"
+        );
+        ensure!(
+            (1..=168).contains(&self.update.interval_hours),
+            "Update interval must be between 1 and 168 hours"
         );
         ensure!(
             self.update.custom_manifest_url.is_empty()

@@ -18,42 +18,38 @@ use crate::{config::Config, process};
 
 mod history;
 mod install;
+mod signed;
 #[allow(unused_imports)]
 pub use history::previous_releases;
 
 pub const REPO: &str = "Nimbuuuuu/Luffy";
 
-/// Release source identifier (local/offline stub when external links are disabled).
+/// GitHub metadata. Independent providers use signed manifests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     GitHub,
-    Mirror,
 }
 
 impl Source {
     fn name(self) -> &'static str {
         match self {
             Source::GitHub => "GitHub",
-            Source::Mirror => "GitHub (Mirror)",
         }
     }
 
     fn api(self) -> &'static str {
         match self {
             Source::GitHub => "https://api.github.com/repos/Nimbuuuuu/Luffy/releases",
-            Source::Mirror => "https://github.com/Nimbuuuuu/Luffy/releases",
         }
     }
 
     fn page(self) -> String {
-        match self {
-            Source::GitHub | Source::Mirror => format!("https://github.com/{REPO}/releases"),
-        }
+        format!("https://github.com/{REPO}/releases")
     }
 }
 pub const ASSET_NAME: &str = "Luffy-Z3-win64.zip";
 pub const ASSET_NAMES: &[&str] = &[
-    "Luffy-Z3-win64.zip",
+    ASSET_NAME,
     "Luffy-win64.zip",
     "Luffy-v2-win64.zip",
     "vodka-win64.zip",
@@ -153,6 +149,8 @@ pub struct UpdateInfo {
     pub checksums_url: Option<String>,
     /// Which release host this came from.
     pub source: String,
+    #[serde(skip)]
+    manifest: Option<ReleaseManifest>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -333,7 +331,15 @@ fn http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("VODKA-Launcher/{CURRENT_VERSION}"))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 8 && allowed_update_url(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                attempt.error("Untrusted release redirect")
+            }
+        }))
+        .user_agent(format!("Luffy-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
@@ -363,118 +369,31 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub or, when GitHub fails, from the mirror.
-#[allow(dead_code)]
-pub fn check() -> Result<UpdateInfo> {
-    check_with_channel(None, ReleaseChannel::Stable, None)
-}
-
-#[allow(dead_code)]
-fn check_source(source: Source) -> Result<UpdateInfo> {
-    history::release(source, None)
-}
-
-/// Channel-aware release check with bounded exponential-backoff failover and
-/// offline cached manifest support.
 pub fn check_with_channel(
-    base: Option<&Path>,
+    root: Option<&Path>,
     channel: ReleaseChannel,
     custom_manifest_url: Option<&str>,
 ) -> Result<UpdateInfo> {
-    let mut errors = Vec::new();
-    for (attempt, delay_ms) in [0u64, 250, 500].into_iter().enumerate() {
-        if delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-        }
-        if let Some(url) = custom_manifest_url.map(str::trim).filter(|u| u.starts_with("https://")) {
-            match check_custom_manifest(url, channel) {
-                Ok((info, manifest)) => {
-                    if let Some(dir) = base {
-                        let _ = save_cached_manifest(dir, &manifest);
-                    }
-                    return Ok(info);
-                }
-                Err(e) if attempt == 0 => errors.push(format!("Custom provider: {e:#}")),
-                Err(_) => {}
-            }
-        }
-        match history::release_for_channel(Source::GitHub, None, channel) {
+    let mut result = None;
+    for delay in [0, 250, 500] {
+        std::thread::sleep(Duration::from_millis(delay));
+        match history::release_for_channel(Source::GitHub, None, channel)
+            .and_then(|info| signed::resolve(info, root, channel))
+        {
             Ok(info) => return Ok(info),
-            Err(e) => {
-                if attempt == 2 {
-                    errors.push(format!("GitHub: {e:#}"));
-                }
-            }
+            Err(e) => result = Some(e),
         }
-        match history::release_for_channel(Source::Mirror, None, channel) {
-            Ok(info) => return Ok(info),
-            Err(e) => {
-                if attempt == 2 {
-                    errors.push(format!("Mirror: {e:#}"));
+        if let Some(url) = custom_manifest_url.map(str::trim).filter(|s| !s.is_empty()) {
+            match signed::provider(url, root, channel) {
+                Ok(info) => return Ok(info),
+                Err(e) => {
+                    result =
+                        result.map(|err| err.context(format!("Configured provider failed: {e:#}")))
                 }
             }
         }
     }
-    if let Some(dir) = base
-        && let Ok(cached) = load_cached_manifest(dir)
-    {
-        return Ok(UpdateInfo {
-            current_version: CURRENT_VERSION.to_owned(),
-            update_available: is_newer(CURRENT_VERSION, &cached.version),
-            latest_version: cached.version.clone(),
-            release_name: format!("v{} (cached offline manifest)", cached.version),
-            release_url: format!("https://github.com/{REPO}/releases"),
-            notes: cached.notes,
-            asset_url: None,
-            asset_size: None,
-            checksums_url: None,
-            source: "Offline Cache".to_owned(),
-        });
-    }
-    bail!("Could not check for updates ({})", errors.join("; "))
-}
-
-fn manifest_cache_path(base: &Path) -> PathBuf {
-    base.join("update-manifest-cache.json")
-}
-
-fn save_cached_manifest(base: &Path, manifest: &ReleaseManifest) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(manifest)?;
-    fs::write(manifest_cache_path(base), bytes)?;
-    Ok(())
-}
-
-fn load_cached_manifest(base: &Path) -> Result<ReleaseManifest> {
-    let text = fs::read_to_string(manifest_cache_path(base))?;
-    Ok(serde_json::from_str(&text)?)
-}
-
-fn check_custom_manifest(url: &str, channel: ReleaseChannel) -> Result<(UpdateInfo, ReleaseManifest)> {
-    ensure!(url.starts_with("https://"), "Custom manifest URL must use HTTPS");
-    let client = http_client(Duration::from_secs(15))?;
-    let resp = client.get(url).header("Accept", "application/json").send()?;
-    ensure!(resp.status().is_success(), "HTTP {}", resp.status());
-    let text = resp.text()?;
-    let manifest: ReleaseManifest = serde_json::from_str(&text).context("Parsing release manifest JSON")?;
-    ensure!(
-        channel == ReleaseChannel::Dev
-            || manifest.channel.is_empty()
-            || manifest.channel.eq_ignore_ascii_case(channel.as_str()),
-        "Manifest channel mismatch"
-    );
-    let info = UpdateInfo {
-        current_version: CURRENT_VERSION.to_owned(),
-        update_available: is_newer(CURRENT_VERSION, &manifest.version),
-        latest_version: manifest.version.clone(),
-        release_name: format!("Luffy v{}", manifest.version),
-        release_url: format!("https://github.com/{REPO}/releases"),
-        notes: manifest.notes.clone(),
-        asset_url: None,
-        asset_size: None,
-        checksums_url: None,
-        source: "Configured Provider".to_owned(),
-    };
-    Ok((info, manifest))
+    Err(result.context("No release source")?)
 }
 
 fn file_sha256(path: &Path) -> Result<String> {
@@ -491,8 +410,8 @@ fn file_sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Checks local installation integrity against `CHECKSUMS.sha256` or cached manifest.
-pub fn verify_installation(base: &Path, core_exe: &Path) -> Result<InstallHealthReport> {
+/// Checks local installation integrity against the installed release, never a candidate update.
+pub fn verify_installation(_base: &Path, core_exe: &Path) -> Result<InstallHealthReport> {
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = core_exe
         .parent()
@@ -504,60 +423,51 @@ pub fn verify_installation(base: &Path, core_exe: &Path) -> Result<InstallHealth
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
     let mut checked = 0usize;
-    let mut manifest_version = None;
-
-    if let Ok(manifest) = load_cached_manifest(base) {
-        manifest_version = Some(manifest.version);
-        for entry in &manifest.files {
-            if allowed_release_entry(&entry.path).is_none() {
-                continue;
-            }
+    let manifest_version = None;
+    let sums_path = install_dir.join("CHECKSUMS.sha256");
+    if sums_path.try_exists()? {
+        let text = fs::read_to_string(&sums_path)?;
+        for line in text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        {
+            let (expected, rel) = line
+                .split_once(char::is_whitespace)
+                .context("Malformed checksum")?;
+            let rel = rel.trim().trim_start_matches('*');
+            ensure!(
+                expected.len() == 64
+                    && expected.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !rel.is_empty()
+                    && Path::new(rel)
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_)))
+                    && !rel.contains(':'),
+                "Invalid checksum entry"
+            );
             checked += 1;
-            let target = install_dir.join(&entry.path);
+            let target = install_dir.join(rel);
             if !target.is_file() {
-                missing.push(entry.path.clone());
-            } else if let Ok(actual) = file_sha256(&target)
-                && !actual.eq_ignore_ascii_case(&entry.sha256)
-            {
-                mismatched.push(entry.path.clone());
+                missing.push(rel.to_owned());
+            } else if !file_sha256(&target)?.eq_ignore_ascii_case(expected) {
+                mismatched.push(rel.to_owned());
             }
         }
+        ensure!(checked > 0, "Empty installation checksum list");
     } else {
-        let sums_path = install_dir.join("CHECKSUMS.sha256");
-        if sums_path.is_file() {
-            let text = fs::read_to_string(&sums_path).unwrap_or_default();
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                let mut parts = trimmed.split_whitespace();
-                let (Some(expected), Some(rel)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                if expected.len() != 64 {
-                    continue;
-                }
-                checked += 1;
-                let target = install_dir.join(rel);
-                if !target.is_file() {
-                    missing.push(rel.to_owned());
-                } else if let Ok(actual) = file_sha256(&target)
-                    && !actual.eq_ignore_ascii_case(expected)
-                {
-                    mismatched.push(rel.to_owned());
-                }
-            }
-        } else {
-            for required in ["Luffy.exe", "Luffy.Launcher.exe", "D3D12/D3D12Core.dll", "SDL3.dll"] {
-                checked += 1;
-                if !install_dir.join(required).is_file() {
-                    missing.push(required.to_owned());
-                }
+        for required in [
+            "Luffy.exe",
+            "Luffy.Launcher.exe",
+            "D3D12/D3D12Core.dll",
+            "SDL3.dll",
+        ] {
+            checked += 1;
+            if !install_dir.join(required).is_file() {
+                missing.push(required.to_owned());
             }
         }
     }
-
     let healthy = missing.is_empty() && mismatched.is_empty();
     Ok(InstallHealthReport {
         install_dir: install_dir.display().to_string(),
@@ -569,7 +479,13 @@ pub fn verify_installation(base: &Path, core_exe: &Path) -> Result<InstallHealth
     })
 }
 
-fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
+fn emit_progress(
+    app: &AppHandle,
+    stage: &str,
+    message: impl Into<String>,
+    bytes: u64,
+    total: Option<u64>,
+) {
     let _ = app.emit(
         "update-progress",
         UpdateProgress {
@@ -621,9 +537,12 @@ fn download_verified_zip(
         "SHA256SUMS.txt download returned HTTP {}",
         sums_resp.status()
     );
-    let sums_text = history::response_text(sums_resp, 64 * 1024).context("Reading SHA256SUMS.txt")?;
-    let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
-        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
+    let sums_text =
+        history::response_text(sums_resp, 64 * 1024).context("Reading SHA256SUMS.txt")?;
+    let filename = asset_url.rsplit('/').next().context("Missing asset name")?;
+    let expected_hash = parse_checksum(&sums_text, filename).with_context(|| {
+        format!("SHA256SUMS.txt did not contain a SHA-256 entry for {filename}")
+    })?;
 
     emit_progress(
         app,
@@ -641,7 +560,10 @@ fn download_verified_zip(
         "Update download returned HTTP {}",
         response.status()
     );
-    ensure!(allowed_update_url(response.url().as_str()), "Unexpected download host");
+    ensure!(
+        allowed_update_url(response.url().as_str()),
+        "Unexpected download host"
+    );
     let total = response.content_length().or(info.asset_size);
     if let Some(len) = total {
         ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
@@ -681,7 +603,10 @@ fn download_verified_zip(
         }
     }
     if let Some(expected) = info.asset_size {
-        ensure!(downloaded == expected, "Release size differs from the published metadata");
+        ensure!(
+            downloaded == expected,
+            "Release size differs from the published metadata"
+        );
     }
     temp.flush().context("Flushing update archive")?;
     temp.as_file_mut().seek(SeekFrom::Start(0))?;
@@ -696,7 +621,7 @@ fn download_verified_zip(
     let actual_hash = format!("{:x}", hasher.finalize());
     ensure!(
         actual_hash.eq_ignore_ascii_case(&expected_hash),
-        "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
+        "SHA-256 mismatch for {filename}: expected {expected_hash}, got {actual_hash}"
     );
 
     Ok(temp)
@@ -723,22 +648,50 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "Luffy.exe" | "Luffy.Dev.exe" | "Luffy.Launcher.exe" | "luffy-validator.exe"
-            | "luffy-gpu-check.exe" | "vodka.exe" | "larp.exe" | "vodka-launcher.exe"
-            | "LICENSE" | "THIRD_PARTY_NOTICES.md" | "README.md" | "BUILD_GUIDE.md"
-            | "KNOWN_ISSUES.md" | "BUILD_INFO.txt" | "CHECKSUMS.sha256" | "CHANGELOG.md",
+            "Luffy.exe"
+            | "Luffy.Dev.exe"
+            | "Luffy.Launcher.exe"
+            | "luffy-validator.exe"
+            | "luffy-vision.exe"
+            | "luffy-gpu-check.exe"
+            | "vodka.exe"
+            | "larp.exe"
+            | "vodka-launcher.exe"
+            | "LICENSE"
+            | "THIRD_PARTY_NOTICES.md"
+            | "README.md"
+            | "BUILD_GUIDE.md"
+            | "Z3_VISION_ARCHITECTURE.md"
+            | "Z3_MCP_SETUP.md"
+            | "KNOWN_ISSUES.md"
+            | "BUILD_INFO.txt"
+            | "CHECKSUMS.sha256"
+            | "CHANGELOG.md",
             None,
         ) => Some(clean),
         ("linux", Some(file))
             if iter.next().is_none()
-                && matches!(file.as_os_str().to_str()?, "setup.sh" | "run.sh" | "common.sh" | "README.md") =>
+                && matches!(
+                    file.as_os_str().to_str()?,
+                    "setup.sh" | "run.sh" | "common.sh" | "README.md"
+                ) =>
         {
             Some(clean)
         }
-        ("scripts", Some(file)) if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() => Some(clean),
-        ("licenses", Some(file)) if iter.next().is_none() && matches!(
-            file.as_os_str().to_str()?, "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt" | "VI-Ultrawide-CREDITS.txt"
-        ) => Some(clean),
+        ("scripts", Some(file))
+            if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() =>
+        {
+            Some(clean)
+        }
+        ("licenses", Some(file))
+            if iter.next().is_none()
+                && matches!(
+                    file.as_os_str().to_str()?,
+                    "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt" | "VI-Ultrawide-CREDITS.txt"
+                ) =>
+        {
+            Some(clean)
+        }
         ("shader-replace", Some(file)) => {
             let name = file.as_os_str().to_str()?;
             if name == "nvidia-od" {
@@ -780,7 +733,10 @@ impl CloseGate {
     }
 
     fn begin_install(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
-        let closing = self.0.try_lock().map_err(|_| anyhow!("Another update is in progress"))?;
+        let closing = self
+            .0
+            .try_lock()
+            .map_err(|_| anyhow!("Another update is in progress"))?;
         ensure!(!*closing, "VODKA is closing");
         Ok(closing)
     }
@@ -792,16 +748,15 @@ pub fn begin_close() -> bool {
     CLOSE_GATE.begin_close()
 }
 
-/// Resolve the selected tag again. Only the official release hosts determine what to install.
-pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
-    let mut info = match version {
-        Some(tag) => history::rollback(tag)?,
-        None => check()?,
-    };
-    if version.is_none() && !info.update_available {
-        bail!("VODKA v{} is already up to date", info.current_version);
-    }
-
+/// Resolve the selected tag again before touching the installation.
+pub fn install_and_restart(
+    app: &AppHandle,
+    base: &Path,
+    core_exe: &Path,
+    version: Option<&str>,
+    expected: Option<&str>,
+    repair: bool,
+) -> Result<UpdateInfo> {
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = if version.is_some() {
         install::rollback_root(base, &current_exe, core_exe)?
@@ -818,32 +773,61 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
             .context("Could not determine VODKA install directory")?
     };
 
+    let cfg = Config::load(base)?;
+    ensure!(
+        cfg.paths.larp_exe == core_exe || core_exe.as_os_str().is_empty(),
+        "Runner selection changed. Reopen the launcher."
+    );
+    let channel = ReleaseChannel::parse(&cfg.update.channel);
+    let info = if let Some(tag) = version {
+        ensure!(!repair, "Choose either repair or rollback");
+        signed::resolve(
+            history::rollback(tag)?,
+            Some(&install_dir),
+            ReleaseChannel::Stable,
+        )?
+    } else if repair {
+        let tag = format!("v{CURRENT_VERSION}");
+        signed::resolve(
+            history::release_for_channel(Source::GitHub, Some(&tag), channel)?,
+            Some(&install_dir),
+            channel,
+        )?
+    } else {
+        let info = check_with_channel(
+            Some(&install_dir),
+            channel,
+            Some(&cfg.update.custom_manifest_url),
+        )?;
+        ensure!(
+            info.update_available && expected == Some(&info.latest_version),
+            "Release changed. Check for updates again."
+        );
+        info
+    };
     let client = http_client(Duration::from_secs(300))?;
-    let download = |info: &UpdateInfo| -> Result<install::Package> {
-        let temp = download_verified_zip(app, &client, info, &install_dir)?;
-        let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        install::unpack(archive, version)
+    let package = if let Some(manifest) = &info.manifest {
+        signed::package(&client, manifest, &install_dir, |bytes| {
+            emit_progress(
+                app,
+                "downloading",
+                "Downloading changed files",
+                bytes,
+                info.asset_size,
+            )
+        })?
+    } else {
+        let temp = download_verified_zip(app, &client, &info, &install_dir)?;
+        install::unpack(temp.reopen()?, version)?
     };
-    let package = match download(&info) {
-        Ok(package) => package,
-        // GitHub answered the check but the download failed: take the same
-        // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = history::release(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
-                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
-            })?;
-            ensure!(
-                mirror.latest_version == info.latest_version,
-                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
-                info.latest_version
-            );
-            let package = download(&mirror)
-                .with_context(|| format!("GitHub download failed ({github:#}), then mirror download failed"))?;
-            info = mirror;
-            package
-        }
-        Err(error) => return Err(error),
-    };
+    if version.is_some()
+        || repair
+        || core_exe.file_name().is_some_and(|n| {
+            n.eq_ignore_ascii_case("Luffy.exe") || n.eq_ignore_ascii_case("Luffy.Dev.exe")
+        })
+    {
+        install::check_runner(&package, core_exe)?;
+    }
 
     let transaction = CLOSE_GATE.begin_install()?;
     emit_progress(
@@ -857,22 +841,27 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         // The configured folder might have changed during a long download.
         install::rollback_root(base, &current_exe, core_exe)?;
     }
-    let (_, installed_vodka_exe) = install::apply(package, &install_dir, Some(&current_exe), |target| {
-        emit_progress(
-            app,
-            "restarting",
-            format!("Installed v{} - restarting VODKA...", info.latest_version),
-            0,
-            None,
-        );
-        // A portable launcher may live outside the selected runner folder.
-        // Restart the same launcher so its config and saves stay selected.
-        let target = if version.is_some() { current_exe.as_path() } else { target };
-        process::command(target)
-            .spawn()
-            .with_context(|| format!("Relaunching {}", target.display()))?;
-        Ok(())
-    })?;
+    let (_, installed_vodka_exe) =
+        install::apply(package, &install_dir, Some(&current_exe), |target| {
+            emit_progress(
+                app,
+                "restarting",
+                format!("Installed v{} - restarting VODKA...", info.latest_version),
+                0,
+                None,
+            );
+            // A portable launcher may live outside the selected runner folder.
+            // Restart the same launcher so its config and saves stay selected.
+            let target = if version.is_some() {
+                current_exe.as_path()
+            } else {
+                target
+            };
+            process::command(target)
+                .spawn()
+                .with_context(|| format!("Relaunching {}", target.display()))?;
+            Ok(())
+        })?;
     // Only a successful forward update may migrate a legacy runner.
     if version.is_none() && installed_vodka_exe {
         if let Ok(mut cfg) = Config::load(base)
@@ -929,7 +918,12 @@ mod tests {
         for name in ["setup.sh", "run.sh", "common.sh", "README.md"] {
             assert!(super::allowed_release_entry(&format!("linux/{name}")).is_some());
         }
-        for path in ["linux/build.sh", "linux/local.env", "linux/run.sh/extra", "linux/../run.sh"] {
+        for path in [
+            "linux/build.sh",
+            "linux/local.env",
+            "linux/run.sh/extra",
+            "linux/../run.sh",
+        ] {
             assert!(super::allowed_release_entry(path).is_none());
         }
     }
@@ -1026,10 +1020,16 @@ mod tests {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
         let text = format!("# release sums\n{hash}  {ASSET_NAME}\n{hash}  vodka-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum(&text, "vodka-win64.zip").as_deref(), Some(hash));
+        assert_eq!(
+            parse_checksum(&text, "vodka-win64.zip").as_deref(),
+            Some(hash)
+        );
         let star = format!("{} *dist/{ASSET_NAME}\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum(&format!("badhash  {ASSET_NAME}"), ASSET_NAME), None);
+        assert_eq!(
+            parse_checksum(&format!("badhash  {ASSET_NAME}"), ASSET_NAME),
+            None
+        );
     }
 
     #[test]
@@ -1095,7 +1095,9 @@ mod tests {
     fn legacy_core_archive_still_installs() {
         let dir = tempfile::tempdir().unwrap();
         let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-        writer.start_file("larp.exe", SimpleFileOptions::default()).unwrap();
+        writer
+            .start_file("larp.exe", SimpleFileOptions::default())
+            .unwrap();
         writer.write_all(b"legacy").unwrap();
         let (launcher, migrated) = apply_archive(writer.finish().unwrap(), dir.path()).unwrap();
         assert!(launcher.is_none() && !migrated);
@@ -1107,8 +1109,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shaders = dir.path().join("shader-replace");
         fs::create_dir(&shaders).unwrap();
-        let retired = ["adc5c689b0552cc2.mesh.dxil", "adc5c689b0552cc2.mesh.views", "adc5c689b0552cc2.mesh.interface"];
-        let custom = ["notes.txt", "custom.dxil", "0123456789abcdef.pixel.dxil.bak", "not-a-valid-hash.pixel.dxil"];
+        let retired = [
+            "adc5c689b0552cc2.mesh.dxil",
+            "adc5c689b0552cc2.mesh.views",
+            "adc5c689b0552cc2.mesh.interface",
+        ];
+        let custom = [
+            "notes.txt",
+            "custom.dxil",
+            "0123456789abcdef.pixel.dxil.bak",
+            "not-a-valid-hash.pixel.dxil",
+        ];
         for name in retired.into_iter().chain(custom) {
             fs::write(shaders.join(name), b"old").unwrap();
         }
@@ -1141,9 +1152,16 @@ mod tests {
             apply_archive(File::open(&zip_path).unwrap(), dir.path()).unwrap();
         assert!(installed_vodka);
         assert_eq!(launcher.as_deref(), Some(b"NEW-LAUNCHER".as_slice()));
-        assert_eq!(fs::read(dir.path().join("vodka.exe")).unwrap(), b"NEW-VODKA-CORE");
         assert_eq!(
-            fs::read(dir.path().join("shader-replace/0123456789abcdef.pixel.dxil")).unwrap(),
+            fs::read(dir.path().join("vodka.exe")).unwrap(),
+            b"NEW-VODKA-CORE"
+        );
+        assert_eq!(
+            fs::read(
+                dir.path()
+                    .join("shader-replace/0123456789abcdef.pixel.dxil")
+            )
+            .unwrap(),
             b"SHADER"
         );
         // User data untouched!
@@ -1167,17 +1185,8 @@ mod tests {
         ));
         assert!(!allowed_update_url("http://github.com/Nimbuuuuu/Luffy"));
         assert!(!allowed_update_url("https://github.com.evil.example/x.zip"));
-        assert!(!allowed_update_url("https://evil.example.com/Luffy-win64.zip"));
-    }
-
-    /// Network test (disabled by default).
-    #[test]
-    #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
-        assert!(!info.source.is_empty());
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
+        assert!(!allowed_update_url(
+            "https://evil.example.com/Luffy-win64.zip"
+        ));
     }
 }

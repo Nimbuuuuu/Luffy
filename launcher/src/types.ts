@@ -14,7 +14,7 @@ export type Language =
   | 'pl'
   | 'tr'
   | 'ko'
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Validator' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Validator' | 'Vision' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -146,6 +146,7 @@ export interface SavedProfile {
 export interface UpdatePreferences {
   channel: 'stable' | 'rc' | 'dev'
   autoCheck: boolean
+  intervalHours?: number
   customManifestUrl: string
 }
 

@@ -3,9 +3,9 @@
 use super::*;
 
 pub(super) struct Package {
-    entries: Vec<(PathBuf, Vec<u8>)>,
-    launcher: Option<Vec<u8>>,
-    vodka: bool,
+    pub(super) entries: Vec<(PathBuf, Vec<u8>)>,
+    pub(super) launcher: Option<Vec<u8>>,
+    pub(super) vodka: bool,
 }
 
 pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Package> {
@@ -82,7 +82,16 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
 
     // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
     // before touching shader-replace/ or the launcher executable.
-    let core = if installed_vodka_exe {
+    let core = if paths.contains("luffy.exe") {
+        ensure!(
+            paths.contains("luffy.launcher.exe")
+                && !paths.contains("vodka.exe")
+                && !paths.contains("vodka-launcher.exe")
+                && !paths.contains("larp.exe"),
+            "Mixed release families"
+        );
+        "Luffy.exe"
+    } else if installed_vodka_exe {
         "vodka.exe"
     } else {
         "larp.exe"
@@ -122,7 +131,7 @@ fn linked(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(super) fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
             ensure!(
@@ -408,19 +417,39 @@ impl<'a> Journal<'a> {
     }
 }
 
-// Older packages always install vodka.exe. With a custom runner name they
-// would leave the configured runtime unchanged and downgrade only the launcher.
+// Reject release families that would leave the selected runtime unchanged.
 // Read the saved path without Config::load, which may migrate and rewrite it.
+pub(super) fn check_runner(package: &Package, selected: &Path) -> Result<()> {
+    ensure!(
+        selected.as_os_str().is_empty()
+            || package
+                .entries
+                .iter()
+                .any(|(name, _)| name.components().count() == 1
+                    && selected
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name.as_os_str()))),
+        "Release does not include the selected runner"
+    );
+    Ok(())
+}
+
 pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Result<PathBuf> {
+    let runner = if current.with_file_name("Luffy.exe").is_file() {
+        "Luffy.exe"
+    } else {
+        "vodka.exe"
+    };
     let core = if selected.as_os_str().is_empty() {
-        current.with_file_name("vodka.exe")
+        current.with_file_name(runner)
     } else {
         selected.to_owned()
     };
     ensure!(
-        core.file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe")),
-        "Select the VODKA executable (vodka.exe)"
+        core.file_name().is_some_and(
+            |n| n.eq_ignore_ascii_case("vodka.exe") || n.eq_ignore_ascii_case("Luffy.exe")
+        ),
+        "Select Luffy.exe or vodka.exe"
     );
     crate::config::validate_path("larpExe", &core)?;
     let file = base.join("launcher-config.json");
@@ -441,7 +470,7 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
     // With no saved path only the adjacent runner is implied. In particular,
     // losing a previously verified external selection must cancel the install.
     let expected = if saved.as_os_str().is_empty() {
-        current.with_file_name("vodka.exe")
+        current.with_file_name(runner)
     } else {
         saved
     };
@@ -450,6 +479,13 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
         "The VODKA path changed. Reopen the launcher before rolling back."
     );
     Ok(core.parent().context("Missing VODKA directory")?.to_owned())
+}
+
+fn unchanged(path: &Path, bytes: &[u8]) -> Result<bool> {
+    Ok(
+        metadata(path)?.is_some_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+            && file_sha256(path)? == format!("{:x}", Sha256::digest(bytes)),
+    )
 }
 
 pub(super) fn apply(
@@ -472,18 +508,33 @@ pub(super) fn apply(
         for (rel, bytes) in &package.entries {
             journal.ensure_parent(root, rel)?;
             let dest = root.join(rel);
-            staged.push((stage(&dest, bytes)?, dest, bytes));
+            if !unchanged(&dest, bytes)? {
+                staged.push((stage(&dest, bytes)?, dest, bytes));
+            }
         }
-        let canonical = root.join("vodka-launcher.exe");
+        let canonical = root.join(
+            if package
+                .entries
+                .iter()
+                .any(|(p, _)| p == Path::new("Luffy.exe"))
+            {
+                "Luffy.Launcher.exe"
+            } else {
+                "vodka-launcher.exe"
+            },
+        );
         let mut launchers = Vec::new();
         let mut target = current;
         if let (Some(current), Some(bytes)) = (current, &package.launcher) {
             if canonical != current
+                && !unchanged(&canonical, bytes)?
                 && fs::canonicalize(&canonical).ok() != Some(fs::canonicalize(current)?)
             {
                 launchers.push((stage(&canonical, bytes)?, canonical.as_path(), bytes, false));
             }
-            launchers.push((stage(current, bytes)?, current, bytes, true));
+            if !unchanged(current, bytes)? {
+                launchers.push((stage(current, bytes)?, current, bytes, true));
+            }
             target = Some(&canonical);
         }
 

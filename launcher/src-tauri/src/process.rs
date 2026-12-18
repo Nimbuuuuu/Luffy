@@ -1226,6 +1226,9 @@ impl Runner {
                 config.paths.larp_exe.display()
             ));
             let result = runner.run(first, &config, &root, nvidia, &mut output);
+            if kind == Kind::Play {
+                crate::vision::disarm(&config.paths.larp_exe);
+            }
             if kind == Kind::Play && config.launch.auto_minimize {
                 if let Some(window) = output.app.get_webview_window("main") {
                     let _ = window.unminimize();
