@@ -245,13 +245,35 @@ fn env_resolution() -> Option<(u32, u32)> {
     ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
 }
 
+fn default_profile_size() -> (u32, u32) {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--console" {
+            if let Some(val) = args.next() {
+                if val.eq_ignore_ascii_case("series-s") {
+                    return (1920, 1080);
+                }
+                if val.eq_ignore_ascii_case("series-x") {
+                    return (3840, 2160);
+                }
+            }
+        }
+    }
+    if std::env::var("LARP_CONSOLE")
+        .is_ok_and(|v| v.to_ascii_lowercase().contains("seriess") || v.to_ascii_lowercase().contains("series-s"))
+    {
+        return (1920, 1080);
+    }
+    (3840, 2160)
+}
+
 fn display_size() -> (u32, u32) {
     static LOGGED: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     let packed = TITLE_OUTPUT.load(std::sync::atomic::Ordering::Acquire);
     let size = if packed != 0 {
         ((packed >> 32) as u32, packed as u32)
     } else {
-        env_resolution().unwrap_or((3840, 2160))
+        env_resolution().unwrap_or_else(default_profile_size)
     };
     let _ = LOGGED.get_or_init(|| {
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");

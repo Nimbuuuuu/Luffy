@@ -15835,7 +15835,22 @@ impl Host {
                 None
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            list.CopyResource(&back, copy_src);
+            if crate::planes::color_adjust_active() {
+                list.ResourceBarrier(&[transition(
+                    copy_src,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                crate::planes::record(self, list, &back, size, format, copy_src, format, false);
+                list.ResourceBarrier(&[transition(
+                    copy_src,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            } else {
+                list.CopyResource(&back, copy_src);
+            }
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }
