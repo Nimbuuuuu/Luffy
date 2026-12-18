@@ -182,8 +182,11 @@ pub(crate) fn emit_frame_sample(s: &FrameSampleData) {
     if !enabled() {
         return;
     }
+    let output = crate::host::swapchain_size();
+    let measured = crate::inspector::measured_render_size(output, crate::dlss::dispatch_sizes());
+    let render = measured.unwrap_or_default();
     send(format!(
-        "{{\"ts_ms\":{},\"kind\":\"frame_sample\",\"state\":\"{}\",\"dt_ms\":{:.3},\"present_ms\":{:.3},\"dlssfg_ms\":{:.3},\"prep_ms\":{:.3},\"pre_prep_ms\":{:.3},\"gpu_wait_ms\":{:.3},\"thin_wait_ms\":{:.3},\"reflex_ms\":{:.3},\"frame_wait_ms\":{:.3},\"heapfeed_ms\":{:.3},\"pso_wait_ms\":{:.3},\"copies_ms\":{:.3},\"copyback_ms\":{:.3},\"draws\":{},\"making\":{},\"startup_active\":{},\"menu_locked\":{},\"block_locked\":{},\"vehicle\":{},\"fg_each\":{},\"pid\":{}}}",
+        "{{\"ts_ms\":{},\"kind\":\"frame_sample\",\"state\":\"{}\",\"dt_ms\":{:.3},\"present_ms\":{:.3},\"dlssfg_ms\":{:.3},\"prep_ms\":{:.3},\"pre_prep_ms\":{:.3},\"gpu_wait_ms\":{:.3},\"thin_wait_ms\":{:.3},\"reflex_ms\":{:.3},\"frame_wait_ms\":{:.3},\"heapfeed_ms\":{:.3},\"pso_wait_ms\":{:.3},\"copies_ms\":{:.3},\"copyback_ms\":{:.3},\"draws\":{},\"making\":{},\"startup_active\":{},\"menu_locked\":{},\"block_locked\":{},\"vehicle\":{},\"fg_each\":{},\"pid\":{},\"output_res\":[{},{}],\"internal_res\":[{},{}],\"internal_res_known\":{},\"upscaler\":\"{}\"}}",
         now_ms(),
         s.state,
         s.dt_ms,
@@ -207,6 +210,8 @@ pub(crate) fn emit_frame_sample(s: &FrameSampleData) {
         s.vehicle,
         s.fg_each,
         std::process::id(),
+        output[0], output[1], render[0], render[1], measured.is_some(),
+        crate::inspector::upscaler_name(crate::dlss::upscaler()),
     ));
 }
 

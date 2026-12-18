@@ -129,6 +129,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage> {
         6 => 4,
         _ => bail!("unsupported PNG color type {color_type}, use WIC"),
     };
+    anyhow::ensure!(width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 33_177_600, "invalid or oversized PNG");
     let stride = width as usize * bpp;
     let expected = height as usize * (stride + 1);
     let mut raw_buf = vec![0u8; expected];
@@ -185,7 +186,7 @@ pub fn write_png(path: &Path, img: &RgbaImage) -> Result<()> {
         raw.extend_from_slice(&img.data[y * stride..(y + 1) * stride]);
     }
     let mut compressed = Vec::with_capacity(raw.len());
-    let mut comp_buf = vec![0u8; raw.len() + 1024];
+    let mut comp_buf = vec![0u8; raw.len() + raw.len() / 100 + 1024];
     let (deflated, rc) = zlib_rs::compress_slice(&mut comp_buf, &raw, zlib_rs::DeflateConfig::default());
     anyhow::ensure!(matches!(rc, ReturnCode::StreamEnd | ReturnCode::Ok));
     compressed.extend_from_slice(deflated);
@@ -526,14 +527,14 @@ pub fn analyze_single_frame(input: &ImageCompareReportInput) -> FrameDefects {
     }
 }
 
-fn to_luma(img: &RgbaImage) -> Vec<f64> {
+pub(crate) fn to_luma(img: &RgbaImage) -> Vec<f64> {
     img.data
         .chunks_exact(4)
         .map(|p| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
         .collect()
 }
 
-fn compute_ssim(a: &[f64], b: &[f64], w: usize, h: usize) -> f64 {
+pub(crate) fn compute_ssim(a: &[f64], b: &[f64], w: usize, h: usize) -> f64 {
     let win = 8usize.min(w).min(h).max(1);
     let step = (win / 2).max(1);
     let c1 = (0.01 * 255.0) * (0.01 * 255.0);

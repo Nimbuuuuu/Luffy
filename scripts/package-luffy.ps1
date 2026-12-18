@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$Destination = 'dist\Luffy-win64',
+    [string]$SourceRevision,
     [switch]$Validate,
     [switch]$SkipRuntimes
 )
@@ -21,6 +22,10 @@ try {
     $dest = Join-Path $root $Destination
     $gitCommit = (& git rev-parse --short=12 HEAD 2>$null | Select-Object -First 1)
     if (-not $gitCommit) { $gitCommit = 'unknown' }
+    if ($SourceRevision) {
+        if ($SourceRevision -notmatch '^[0-9a-f]{40}$') { throw 'Invalid source revision' }
+        $gitCommit = $SourceRevision.Substring(0,12)
+    }
     $gitBranch = (& git rev-parse --abbrev-ref HEAD 2>$null | Select-Object -First 1)
     if (-not $gitBranch) { $gitBranch = 'unknown' }
     $buildStamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
@@ -40,7 +45,7 @@ try {
     Invoke-Checked 'cargo' @('build', '--release', '--manifest-path', 'launcher\src-tauri\Cargo.toml')
 
     # Build workspace release binaries + diagnostics runtime
-    Invoke-Checked 'cargo' @('build', '--release', '-p', 'larp', '-p', 'luffy-validator', '-p', 'luffy-gpu-check')
+    Invoke-Checked 'cargo' @('build', '--release', '-p', 'larp', '-p', 'luffy-validator', '-p', 'luffy-gpu-check', '-p', 'luffy-vision')
     Invoke-Checked 'cargo' @('build', '--profile', 'diag', '-p', 'larp', '--features', 'diagnostics')
 
     # Ensure destination preserves existing verified runtimes before cleaning binaries
@@ -80,6 +85,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $cargoTarget 'release\vodka.exe') -Destination (Join-Path $dest 'Luffy.exe') -Force
     Copy-Item -LiteralPath (Join-Path $cargoTarget 'diag\vodka.exe') -Destination (Join-Path $dest 'Luffy.Dev.exe') -Force
     Copy-Item -LiteralPath (Join-Path $cargoTarget 'release\luffy-validator.exe') -Destination (Join-Path $dest 'luffy-validator.exe') -Force
+    Copy-Item -LiteralPath (Join-Path $cargoTarget 'release\luffy-vision.exe') -Destination (Join-Path $dest 'luffy-vision.exe') -Force
     Copy-Item -LiteralPath (Join-Path $cargoTarget 'release\luffy-gpu-check.exe') -Destination (Join-Path $dest 'luffy-gpu-check.exe') -Force
     Copy-Item -LiteralPath (Join-Path $root 'launcher\src-tauri\target\release\larp-launcher.exe') -Destination (Join-Path $dest 'Luffy.Launcher.exe') -Force
 
@@ -91,7 +97,7 @@ try {
     Copy-Item -LiteralPath $shaderSrc -Destination (Join-Path $dest 'shader-replace') -Recurse -Force
 
     # Copy public testing docs and license notices
-    foreach ($doc in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'BUILD_GUIDE.md', 'KNOWN_ISSUES.md')) {
+    foreach ($doc in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'BUILD_GUIDE.md', 'KNOWN_ISSUES.md', 'Z3_MCP_SETUP.md', 'Z3_VISION_ARCHITECTURE.md')) {
         if (Test-Path (Join-Path $root $doc)) {
             Copy-Item -LiteralPath (Join-Path $root $doc) -Destination (Join-Path $dest $doc) -Force
         }

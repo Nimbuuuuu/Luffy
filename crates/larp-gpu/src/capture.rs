@@ -7,6 +7,7 @@
 //! ([`key`], F7; or a file named `now` in the folder).
 
 use std::path::PathBuf;
+pub mod vision;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -297,6 +298,24 @@ pub(crate) fn write_png_rgb_async(
     bgra: bool,
     rows: &[u8],
 ) {
+    let (w, h, raw) = png_rows(full, width, height, pitch, bgra, rows);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let write = move || {
+        match encode_png(w, h, &raw).and_then(|png| std::fs::write(&path, png)) {
+            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
+        tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
+fn png_rows(full: bool, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) -> (u32, u32, Vec<u8>) {
     let step = if full { 1usize } else { 2usize };
     let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
     // Filter byte 0 per row, then RGB of every `step`-th pixel of every `step`-th row.
@@ -313,31 +332,24 @@ pub(crate) fn write_png_rgb_async(
             }
         }
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = std::fs::create_dir_all(parent);
+    (w, h, raw)
+}
+
+fn encode_png(w: u32, h: u32, raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
+    if rc != zlib_rs::ReturnCode::Ok {
+        return Err(std::io::Error::other("PNG compression failed"));
     }
-    let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
-        }
-    };
-    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
-        tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
-    }
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    Ok(png)
 }
 
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -468,6 +480,16 @@ pub(crate) fn write_png_from_read_back(
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
+    with_pixels(buffer, footprint, |w, h, pitch, bgra, rows| {
+        write_png_rgb_async(path, full, w, h, pitch, bgra, rows);
+    })
+}
+
+fn with_pixels(
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    consume: impl FnOnce(u32, u32, usize, bool, &[u8]),
+) -> bool {
     let f = footprint.Footprint;
     enum PixelLayout {
         Rgba8,
@@ -484,20 +506,19 @@ pub(crate) fn write_png_from_read_back(
         }
     };
     let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
+    // SAFETY: callers wait for the copy. The final row may omit pitch padding.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return false;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        let len = f.RowPitch as usize * (f.Height as usize - 1) + f.Width as usize * 4;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         match layout {
             PixelLayout::Rgba8 => {
-                write_png_rgb_async(path, full, f.Width, f.Height, f.RowPitch as usize, false, rows);
+                consume(f.Width, f.Height, f.RowPitch as usize, false, rows);
             }
             PixelLayout::Bgra8 => {
-                write_png_rgb_async(path, full, f.Width, f.Height, f.RowPitch as usize, true, rows);
+                consume(f.Width, f.Height, f.RowPitch as usize, true, rows);
             }
             PixelLayout::Rgb10A2 => {
                 let mut conv = vec![0u8; (f.Width as usize * 4) * f.Height as usize];
@@ -512,7 +533,7 @@ pub(crate) fn write_png_from_read_back(
                         dst_row[x * 4 + 3] = 255;
                     }
                 }
-                write_png_rgb_async(path, full, f.Width, f.Height, f.Width as usize * 4, false, &conv);
+                consume(f.Width, f.Height, f.Width as usize * 4, false, &conv);
             }
         }
         buffer.Unmap(0, None);
