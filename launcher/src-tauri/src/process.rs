@@ -392,6 +392,18 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_HAPTICS_GAIN_DB",
     "LARP_HIDE_PAD_CURSOR",
     "LARP_HITCH_MS",
+    "LARP_COLOR_BRIGHTNESS",
+    "LARP_COLOR_CONTRAST",
+    "LARP_COLOR_SATURATION",
+    "LARP_COLOR_GAMMA",
+    "LARP_COLOR_EXPOSURE",
+    "LARP_COLOR_TEMP",
+    "LARP_COLOR_TINT",
+    "LARP_COLOR_VIBRANCE",
+    "LARP_COLOR_BLACK_LEVEL",
+    "LARP_COLOR_WHITE_LEVEL",
+    "LARP_COLOR_SHARPEN",
+    "LARP_PIPELINE_EVICT_MS",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -772,6 +784,26 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.inspector_anomalies {
         child.env("LARP_INSPECTOR_ANOMALIES", "1");
+    }
+    if let Some(evict) = launch.pipeline_evict_ms {
+        child.env("LARP_PIPELINE_EVICT_MS", evict.to_string());
+    }
+    for (key, value, neutral) in [
+        ("LARP_COLOR_BRIGHTNESS", launch.color_brightness, 0.0_f32),
+        ("LARP_COLOR_CONTRAST", launch.color_contrast, 1.0_f32),
+        ("LARP_COLOR_SATURATION", launch.color_saturation, 1.0_f32),
+        ("LARP_COLOR_GAMMA", launch.color_gamma, 1.0_f32),
+        ("LARP_COLOR_EXPOSURE", launch.color_exposure, 0.0_f32),
+        ("LARP_COLOR_TEMP", launch.color_temperature, 0.0_f32),
+        ("LARP_COLOR_TINT", launch.color_tint, 0.0_f32),
+        ("LARP_COLOR_VIBRANCE", launch.color_vibrance, 0.0_f32),
+        ("LARP_COLOR_BLACK_LEVEL", launch.color_black_level, 0.0_f32),
+        ("LARP_COLOR_WHITE_LEVEL", launch.color_white_level, 1.0_f32),
+        ("LARP_COLOR_SHARPEN", launch.color_sharpen, 0.0_f32),
+    ] {
+        if (value - neutral).abs() >= 1e-4 {
+            child.env(key, format!("{value:.3}"));
+        }
     }
 
     child

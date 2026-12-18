@@ -46,7 +46,9 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
             rel.display()
         );
         remaining -= bytes.len() as u64;
-        if rel == Path::new("vodka.exe")
+        if rel == Path::new("Luffy.exe")
+            || rel == Path::new("Luffy.Launcher.exe")
+            || rel == Path::new("vodka.exe")
             || rel == Path::new("larp.exe")
             || rel == Path::new("vodka-launcher.exe")
         {
@@ -56,10 +58,10 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
                 rel.display()
             );
         }
-        if rel == Path::new("vodka-launcher.exe") {
+        if rel == Path::new("Luffy.Launcher.exe") || rel == Path::new("vodka-launcher.exe") {
             launcher_bytes = Some(bytes);
         } else {
-            if rel == Path::new("vodka.exe") {
+            if rel == Path::new("Luffy.exe") || rel == Path::new("vodka.exe") {
                 installed_vodka_exe = true;
             }
             entries.push((rel, bytes));

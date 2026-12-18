@@ -263,24 +263,53 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    Ok(updater::UpdateInfo {
-        current_version: updater::CURRENT_VERSION.to_owned(),
-        latest_version: updater::CURRENT_VERSION.to_owned(),
-        update_available: false,
-        release_name: format!("v{}", updater::CURRENT_VERSION),
-        release_url: String::new(),
-        notes: String::new(),
-        asset_url: None,
-        asset_size: None,
-        checksums_url: None,
-        source: "Local".to_owned(),
+async fn check_update(
+    state: State<'_, Launcher>,
+    channel: Option<String>,
+    custom_manifest_url: Option<String>,
+) -> Reply<updater::UpdateInfo> {
+    let base = state.base.clone();
+    let chan = channel
+        .as_deref()
+        .map(updater::ReleaseChannel::parse)
+        .unwrap_or_default();
+    async_runtime::spawn_blocking(move || {
+        Ok(match updater::check_with_channel(Some(&base), chan, custom_manifest_url.as_deref()) {
+            Ok(info) => info,
+            Err(err) => updater::UpdateInfo {
+                current_version: updater::CURRENT_VERSION.to_owned(),
+                latest_version: updater::CURRENT_VERSION.to_owned(),
+                update_available: false,
+                release_name: format!("v{}", updater::CURRENT_VERSION),
+                release_url: String::new(),
+                notes: err.to_string(),
+                asset_url: None,
+                asset_size: None,
+                checksums_url: None,
+                source: "Offline".to_owned(),
+            },
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn verify_installation(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+) -> Reply<updater::InstallHealthReport> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(updater::verify_installation(&base, &larp_exe)))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
-    Ok(Vec::new())
+    async_runtime::spawn_blocking(|| reply(updater::previous_releases()))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -754,6 +783,7 @@ fn main() {
             install_runtimes,
             import_runtime,
             check_update,
+            verify_installation,
             previous_releases,
             install_update,
             open_logs,

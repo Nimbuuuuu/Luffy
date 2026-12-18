@@ -51,9 +51,90 @@ impl Source {
         }
     }
 }
-pub const ASSET_NAME: &str = "vodka-win64.zip";
+pub const ASSET_NAME: &str = "Luffy-Z3-win64.zip";
+pub const ASSET_NAMES: &[&str] = &[
+    "Luffy-Z3-win64.zip",
+    "Luffy-win64.zip",
+    "Luffy-v2-win64.zip",
+    "vodka-win64.zip",
+];
+pub const MANIFEST_NAME: &str = "luffy-manifest.json";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseChannel {
+    #[default]
+    Stable,
+    Rc,
+    Dev,
+}
+
+impl ReleaseChannel {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rc" => Self::Rc,
+            "dev" | "development" => Self::Dev,
+            _ => Self::Stable,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Rc => "rc",
+            Self::Dev => "dev",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestFileEntry {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub delta_url: Option<String>,
+    #[serde(default)]
+    pub delta_base_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseManifest {
+    pub version: String,
+    #[serde(default)]
+    pub build_id: String,
+    #[serde(default)]
+    pub commit: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub min_compatible_version: String,
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub cache_version: u32,
+    #[serde(default)]
+    pub files: Vec<ManifestFileEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallHealthReport {
+    pub install_dir: String,
+    pub checked_files: usize,
+    pub missing_files: Vec<String>,
+    pub mismatched_files: Vec<String>,
+    pub healthy: bool,
+    pub manifest_version: Option<String>,
+}
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
@@ -285,16 +366,207 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// The latest release, from GitHub or, when GitHub fails, from the mirror.
 #[allow(dead_code)]
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
-        Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. Mirror: {mirror:#}")
-        }),
-    }
+    check_with_channel(None, ReleaseChannel::Stable, None)
 }
 
+#[allow(dead_code)]
 fn check_source(source: Source) -> Result<UpdateInfo> {
     history::release(source, None)
+}
+
+/// Channel-aware release check with bounded exponential-backoff failover and
+/// offline cached manifest support.
+pub fn check_with_channel(
+    base: Option<&Path>,
+    channel: ReleaseChannel,
+    custom_manifest_url: Option<&str>,
+) -> Result<UpdateInfo> {
+    let mut errors = Vec::new();
+    for (attempt, delay_ms) in [0u64, 250, 500].into_iter().enumerate() {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        if let Some(url) = custom_manifest_url.map(str::trim).filter(|u| u.starts_with("https://")) {
+            match check_custom_manifest(url, channel) {
+                Ok((info, manifest)) => {
+                    if let Some(dir) = base {
+                        let _ = save_cached_manifest(dir, &manifest);
+                    }
+                    return Ok(info);
+                }
+                Err(e) if attempt == 0 => errors.push(format!("Custom provider: {e:#}")),
+                Err(_) => {}
+            }
+        }
+        match history::release_for_channel(Source::GitHub, None, channel) {
+            Ok(info) => return Ok(info),
+            Err(e) => {
+                if attempt == 2 {
+                    errors.push(format!("GitHub: {e:#}"));
+                }
+            }
+        }
+        match history::release_for_channel(Source::Mirror, None, channel) {
+            Ok(info) => return Ok(info),
+            Err(e) => {
+                if attempt == 2 {
+                    errors.push(format!("Mirror: {e:#}"));
+                }
+            }
+        }
+    }
+    if let Some(dir) = base
+        && let Ok(cached) = load_cached_manifest(dir)
+    {
+        return Ok(UpdateInfo {
+            current_version: CURRENT_VERSION.to_owned(),
+            update_available: is_newer(CURRENT_VERSION, &cached.version),
+            latest_version: cached.version.clone(),
+            release_name: format!("v{} (cached offline manifest)", cached.version),
+            release_url: format!("https://github.com/{REPO}/releases"),
+            notes: cached.notes,
+            asset_url: None,
+            asset_size: None,
+            checksums_url: None,
+            source: "Offline Cache".to_owned(),
+        });
+    }
+    bail!("Could not check for updates ({})", errors.join("; "))
+}
+
+fn manifest_cache_path(base: &Path) -> PathBuf {
+    base.join("update-manifest-cache.json")
+}
+
+fn save_cached_manifest(base: &Path, manifest: &ReleaseManifest) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(manifest)?;
+    fs::write(manifest_cache_path(base), bytes)?;
+    Ok(())
+}
+
+fn load_cached_manifest(base: &Path) -> Result<ReleaseManifest> {
+    let text = fs::read_to_string(manifest_cache_path(base))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn check_custom_manifest(url: &str, channel: ReleaseChannel) -> Result<(UpdateInfo, ReleaseManifest)> {
+    ensure!(url.starts_with("https://"), "Custom manifest URL must use HTTPS");
+    let client = http_client(Duration::from_secs(15))?;
+    let resp = client.get(url).header("Accept", "application/json").send()?;
+    ensure!(resp.status().is_success(), "HTTP {}", resp.status());
+    let text = resp.text()?;
+    let manifest: ReleaseManifest = serde_json::from_str(&text).context("Parsing release manifest JSON")?;
+    ensure!(
+        channel == ReleaseChannel::Dev
+            || manifest.channel.is_empty()
+            || manifest.channel.eq_ignore_ascii_case(channel.as_str()),
+        "Manifest channel mismatch"
+    );
+    let info = UpdateInfo {
+        current_version: CURRENT_VERSION.to_owned(),
+        update_available: is_newer(CURRENT_VERSION, &manifest.version),
+        latest_version: manifest.version.clone(),
+        release_name: format!("Luffy v{}", manifest.version),
+        release_url: format!("https://github.com/{REPO}/releases"),
+        notes: manifest.notes.clone(),
+        asset_url: None,
+        asset_size: None,
+        checksums_url: None,
+        source: "Configured Provider".to_owned(),
+    };
+    Ok((info, manifest))
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Checks local installation integrity against `CHECKSUMS.sha256` or cached manifest.
+pub fn verify_installation(base: &Path, core_exe: &Path) -> Result<InstallHealthReport> {
+    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let install_dir = core_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| current_exe.parent())
+        .context("Could not determine install directory")?
+        .to_path_buf();
+
+    let mut missing = Vec::new();
+    let mut mismatched = Vec::new();
+    let mut checked = 0usize;
+    let mut manifest_version = None;
+
+    if let Ok(manifest) = load_cached_manifest(base) {
+        manifest_version = Some(manifest.version);
+        for entry in &manifest.files {
+            if allowed_release_entry(&entry.path).is_none() {
+                continue;
+            }
+            checked += 1;
+            let target = install_dir.join(&entry.path);
+            if !target.is_file() {
+                missing.push(entry.path.clone());
+            } else if let Ok(actual) = file_sha256(&target)
+                && !actual.eq_ignore_ascii_case(&entry.sha256)
+            {
+                mismatched.push(entry.path.clone());
+            }
+        }
+    } else {
+        let sums_path = install_dir.join("CHECKSUMS.sha256");
+        if sums_path.is_file() {
+            let text = fs::read_to_string(&sums_path).unwrap_or_default();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let mut parts = trimmed.split_whitespace();
+                let (Some(expected), Some(rel)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                if expected.len() != 64 {
+                    continue;
+                }
+                checked += 1;
+                let target = install_dir.join(rel);
+                if !target.is_file() {
+                    missing.push(rel.to_owned());
+                } else if let Ok(actual) = file_sha256(&target)
+                    && !actual.eq_ignore_ascii_case(expected)
+                {
+                    mismatched.push(rel.to_owned());
+                }
+            }
+        } else {
+            for required in ["Luffy.exe", "Luffy.Launcher.exe", "D3D12/D3D12Core.dll", "SDL3.dll"] {
+                checked += 1;
+                if !install_dir.join(required).is_file() {
+                    missing.push(required.to_owned());
+                }
+            }
+        }
+    }
+
+    let healthy = missing.is_empty() && mismatched.is_empty();
+    Ok(InstallHealthReport {
+        install_dir: install_dir.display().to_string(),
+        checked_files: checked,
+        missing_files: missing,
+        mismatched_files: mismatched,
+        healthy,
+        manifest_version,
+    })
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -451,8 +723,10 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
-            | "CHANGELOG.md",
+            "Luffy.exe" | "Luffy.Dev.exe" | "Luffy.Launcher.exe" | "luffy-validator.exe"
+            | "luffy-gpu-check.exe" | "vodka.exe" | "larp.exe" | "vodka-launcher.exe"
+            | "LICENSE" | "THIRD_PARTY_NOTICES.md" | "README.md" | "BUILD_GUIDE.md"
+            | "KNOWN_ISSUES.md" | "BUILD_INFO.txt" | "CHECKSUMS.sha256" | "CHANGELOG.md",
             None,
         ) => Some(clean),
         ("linux", Some(file))
@@ -750,11 +1024,12 @@ mod tests {
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  vodka-win64.zip\n");
+        let text = format!("# release sums\n{hash}  {ASSET_NAME}\n{hash}  vodka-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/vodka-win64.zip\n", hash.to_uppercase());
+        assert_eq!(parse_checksum(&text, "vodka-win64.zip").as_deref(), Some(hash));
+        let star = format!("{} *dist/{ASSET_NAME}\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  vodka-win64.zip", ASSET_NAME), None);
+        assert_eq!(parse_checksum(&format!("badhash  {ASSET_NAME}"), ASSET_NAME), None);
     }
 
     #[test]

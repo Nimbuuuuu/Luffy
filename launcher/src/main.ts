@@ -16,6 +16,7 @@ import {
   advancedEngineFields,
   advancedMemoryFields,
   allowsNative,
+  colorCalibrationFields,
   controllerExtraFields,
   renderDimensions,
   advancedGroup,
@@ -75,6 +76,7 @@ import type {
   Config,
   Definition,
   Hardware,
+  InstallHealthReport,
   LaunchOptions,
   LiveTelemetry,
   LogFilter,
@@ -214,6 +216,7 @@ let colorSaveTimer: number | undefined
 let brandSaveTimer: number | undefined
 let customLogoDataUrl = ''
 let customHeroDataUrl = ''
+let installHealth: InstallHealthReport | undefined
 const copyFeedback = new WeakMap<HTMLButtonElement, { html: string; timer: number }>()
 let bindingsState: Bindings | undefined
 let bindingsPath = ''
@@ -2656,12 +2659,129 @@ function drawSettingsTabContent(): void {
     resetBtn.hidden = settingsTab === 'game'
   }
 
+function renderGraphicsProfilesCard(): string {
+  const saved = config.savedProfiles ?? []
+  const modifiedCount = Object.keys(values).filter(k => values[k] && values[k] !== 'default').length
+  return `
+    <div class="adv-section">
+      <div class="adv-section-head">
+        <h3 class="adv-section-title">${tx('Graphics Profiles')}</h3>
+        <span class="readiness-pill">${tx('{0} active overrides', modifiedCount)}</span>
+      </div>
+      <div class="z3-profile-grid" role="group" aria-label="${tx('Graphics Profiles')}">
+        <button type="button" class="btn sm" data-z3-profile="series-s-ref">${tx('Xbox Series S Reference')}</button>
+        <button type="button" class="btn sm" data-z3-profile="series-x-ref">${tx('Xbox Series X Reference')}</button>
+        <button type="button" class="btn sm" data-z3-profile="accuracy-first">${tx('Accuracy First')}</button>
+        <button type="button" class="btn sm" data-z3-profile="balanced">${tx('Balanced')}</button>
+        <button type="button" class="btn sm" data-z3-profile="performance">${tx('Performance')}</button>
+        <button type="button" class="btn sm" data-z3-profile="low-vram">${tx('Low VRAM')}</button>
+        <button type="button" class="btn sm" data-z3-profile="experimental">${tx('Experimental')}</button>
+      </div>
+      <div class="z3-profile-grid">
+        <button type="button" class="btn sm" data-action="save-custom-profile">${tx('Save Custom Profile')}</button>
+        <button type="button" class="btn sm" data-action="export-profile-json">${tx('Export Profile JSON')}</button>
+        <button type="button" class="btn sm" data-action="import-profile-json">${tx('Import Profile JSON')}</button>
+      </div>
+      ${saved.length ? `<div class="z3-profile-grid">${saved.map(p => `
+        <span class="z3-custom-profile-chip">
+          <button type="button" class="btn sm ghost" data-apply-saved-profile="${esc(p.id)}">${esc(p.name)}</button>
+          <button type="button" class="btn sm ghost" data-dup-saved-profile="${esc(p.id)}" title="${tx('Duplicate')}">+</button>
+          <button type="button" class="btn sm ghost" data-del-saved-profile="${esc(p.id)}" aria-label="${tx('Delete')}">${icons.close}</button>
+        </span>`).join('')}</div>` : ''}
+    </div>`
+}
+
+function renderCalibrationPatternHtml(): string {
+  const ramp = Array.from({ length: 16 }, (_, i) => {
+    const v = Math.round((i / 15) * 255)
+    return `<span style="background:rgb(${v},${v},${v})"></span>`
+  }).join('')
+  const bars = ['#ffffff', '#ffff00', '#00ffff', '#00ff00', '#ff00ff', '#ff0000', '#0000ff', '#000000']
+    .map(c => `<span style="background:${c}"></span>`).join('')
+  const shadows = [1, 2, 3, 4, 5, 95, 96, 97, 98, 99]
+    .map(pct => {
+      const v = Math.round((pct / 100) * 255)
+      return `<span class="cal-step-cell" style="background:rgb(${v},${v},${v});color:${pct > 50 ? '#111' : '#ccc'}">${pct}%</span>`
+    }).join('')
+  return `
+    <details class="card adv-disclosure">
+      <summary>
+        <span class="card-head-left">
+          <span class="card-title">${tx('Display Calibration Pattern')}</span>
+          <span class="card-subtitle">${tx('Grayscale ramp, color bars, shadow/highlight clipping steps, and 2.2 gamma checker.')}</span>
+        </span>
+        <span class="chevron">${icons.chevron}</span>
+      </summary>
+      <div class="calibration-pattern" aria-label="${tx('Display Calibration Pattern')}">
+        <div class="cal-ramp">${ramp}</div>
+        <div class="cal-bars">${bars}</div>
+        <div class="cal-steps">${shadows}</div>
+        <div class="cal-gamma-check" title="2.2 Gamma Checkerboard"></div>
+      </div>
+    </details>`
+}
+
+function renderUpdaterSection(): string {
+  const upd = config.update ?? { channel: 'stable', autoCheck: true, customManifestUrl: '' }
+  return `
+    <div class="adv-section">
+      <div class="adv-section-head">
+        <h3 class="adv-section-title">${tx('Updates & Installation Integrity')}</h3>
+        <div class="z3-profile-grid">
+          <button type="button" class="btn sm" data-action="check-update-now">${icons.refresh}<span>${tx('Check for Updates')}</span></button>
+          <button type="button" class="btn sm" data-action="verify-install-now">${icons.shieldCheck}<span>${tx('Verify Installation')}</span></button>
+        </div>
+      </div>
+      <div class="flat-rows">
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-label">${tx('Release Channel')}</span>
+            <p class="setting-desc">${tx('Stable tracks verified releases. Release Candidate and Development track preview builds.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            ${renderChoices('option', 'updateChannel' as keyof LaunchOptions, 'Release Channel', upd.channel, [
+              { value: 'stable', label: 'Stable' },
+              { value: 'rc', label: 'Release Candidate' },
+              { value: 'dev', label: 'Development' },
+            ])}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <label class="setting-label" for="custom-manifest-url">${tx('Custom Update Manifest URL')}</label>
+            <p class="setting-desc">${tx('Optional HTTPS maintainer manifest URL used alongside official GitHub Releases failover.')}</p>
+          </div>
+          <div class="setting-control-cell wide">
+            <input class="input" id="custom-manifest-url" data-update-url="1" value="${esc(upd.customManifestUrl)}" placeholder="https://example.com/luffy-manifest.json">
+          </div>
+        </div>
+        ${installHealth ? `<div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-label">${tx('Installation Verification')}</span>
+            <p class="setting-desc">${installHealth.healthy
+              ? tx('All {0} verified files intact.', installHealth.checkedFiles)
+              : tx('Missing: {0}, Mismatched: {1}', installHealth.missingFiles.length, installHealth.mismatchedFiles.length)}</p>
+          </div>
+        </div>` : ''}
+      </div>
+    </div>`
+}
+
   if (settingsTab === 'graphics') {
     replaceContent(host, `
+      ${renderGraphicsProfilesCard()}
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
         <h3 class="adv-section-title">${tx('HDR & Ultrawide Fine-Tuning')}</h3>
         <div class="flat-rows">${graphicsTuningFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <div class="adv-section-head">
+          <h3 class="adv-section-title">${tx('Color Calibration & Post-Display')}</h3>
+          <button type="button" class="btn sm ghost" data-action="reset-color-adjust">${icons.revert}<span>${tx('Reset Color Adjustments')}</span></button>
+        </div>
+        <div class="flat-rows">${colorCalibrationFields.map(renderFieldByKey).join('')}</div>
+        ${renderCalibrationPatternHtml()}
       </div>
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('Post-Processing & Screen Effects'))}</h3>
@@ -2702,6 +2822,7 @@ function drawSettingsTabContent(): void {
         </div>
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
+      ${renderUpdaterSection()}
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
         <div class="flat-rows">
@@ -3947,7 +4068,7 @@ async function resetActiveSettingsTab(): Promise<void> {
   let tabLabel = ''
   if (settingsTab === 'graphics') {
     tabLabel = 'Graphics'
-    launchChanged = resetKeys([...graphicsTabFields, ...graphicsTuningFields, ...postfxFields, ...worldFields])
+    launchChanged = resetKeys([...graphicsTabFields, ...graphicsTuningFields, ...colorCalibrationFields, ...postfxFields, ...worldFields])
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)
@@ -4364,6 +4485,81 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'quick-preset-max':
       applyQuickPerformanceProfile('max')
       break
+    case 'reset-color-adjust':
+      Object.assign(config.launch, {
+        colorBrightness: 0,
+        colorContrast: 1,
+        colorSaturation: 1,
+        colorGamma: 1,
+        colorExposure: 0,
+        colorTemperature: 0,
+        colorTint: 0,
+        colorVibrance: 0,
+        colorBlackLevel: 0,
+        colorWhiteLevel: 1,
+        colorSharpen: 0,
+      })
+      drawSettingsTabContent()
+      await saveConfig(t('Color adjustments reset'))
+      break
+    case 'save-custom-profile': {
+      const idx = (config.savedProfiles?.length ?? 0) + 1
+      const profileName = window.prompt(t('Profile name'), `Custom ${idx}`)?.trim()
+      if (!profileName) break
+      config.savedProfiles = config.savedProfiles ?? []
+      config.savedProfiles.push({
+        id: `p-${Date.now()}`,
+        name: profileName,
+        description: '',
+        launch: { ...config.launch },
+        settings: { ...values },
+      })
+      drawSettingsTabContent()
+      await saveConfig(t('Profile saved'))
+      break
+    }
+    case 'export-profile-json': {
+      const json = JSON.stringify({ launch: config.launch, settings: values }, null, 2)
+      await navigator.clipboard.writeText(json)
+      setNotice(t('Copied profile JSON to clipboard.'))
+      break
+    }
+    case 'import-profile-json': {
+      const raw = window.prompt(t('Paste exported profile JSON'))?.trim()
+      if (!raw) break
+      const parsed = JSON.parse(raw) as { launch?: Partial<LaunchOptions>; settings?: Values }
+      if (parsed.launch) Object.assign(config.launch, parsed.launch)
+      if (parsed.settings) {
+        Object.assign(pendingSettingWrites, parsed.settings)
+        Object.assign(values, parsed.settings)
+        await flushSettingWrites(t('Profile imported'))
+      }
+      drawSettingsTabContent()
+      await saveConfig(t('Profile imported'))
+      break
+    }
+    case 'check-update-now': {
+      const upd = config.update ?? { channel: 'stable', autoCheck: true, customManifestUrl: '' }
+      const info = await invoke<UpdateInfo>('check_update', {
+        channel: upd.channel,
+        customManifestUrl: upd.customManifestUrl || null,
+      })
+      updateInfo = info
+      updateDismissed = false
+      drawUpdateUi()
+      setNotice(info.updateAvailable
+        ? t('Update available: v{0} ({1})', info.latestVersion ?? boot.appVersion, info.source ?? 'Local')
+        : t('Up to date: v{0} ({1})', info.currentVersion ?? boot.appVersion, info.source ?? 'Local'))
+      break
+    }
+    case 'verify-install-now': {
+      installHealth = await invoke<InstallHealthReport>('verify_installation', { larpExe: config.paths.larpExe })
+      drawSettingsTabContent()
+      setNotice(installHealth.healthy
+        ? t('Installation healthy ({0} files verified).', installHealth.checkedFiles)
+        : t('Installation needs repair: {0} missing, {1} mismatched.', installHealth.missingFiles.length, installHealth.mismatchedFiles.length), !installHealth.healthy)
+      break
+    }
     case 'palette-copy': {
       const css = formatCssTokensSnippet(config.theme)
       await navigator.clipboard.writeText(css)
@@ -4850,6 +5046,11 @@ function wireEvents(): void {
         if (kind === 'setting') {
           saveTitleSetting(key, val)
           refreshSettingsViewPreservingFocus()
+        } else if (kind === 'option' && (key as string) === 'updateChannel') {
+          config.update = config.update ?? { channel: 'stable', autoCheck: true, customManifestUrl: '' }
+          config.update.channel = val as 'stable' | 'rc' | 'dev'
+          drawSettingsTabContent()
+          void saveConfig(t('Update channel saved'))
         } else if (kind === 'theme') {
           Object.assign(config.theme, { [key]: val })
           updateBrandChrome()
@@ -4880,6 +5081,69 @@ function wireEvents(): void {
           b.tabIndex = selected ? 0 : -1
         }
         appendConsoleLines(logLines, true)
+      } else if (button.dataset.z3Profile) {
+        const p = button.dataset.z3Profile
+        const nvidia = isNvidiaGpu()
+        const writePatch = (patch: Record<string, string>) => {
+          Object.assign(pendingSettingWrites, patch)
+          Object.assign(values, patch)
+        }
+        if (p === 'series-s-ref') {
+          config.launch.console = 'series-s'
+          config.launch.resolution = 'default'
+          config.launch.pipelineEvictMs = 0
+          writePatch({ upscaler: 'off', frame_generation: 'default', frame_rate: '30', texture_detail: 'default' })
+        } else if (p === 'series-x-ref') {
+          config.launch.console = 'series-x'
+          config.launch.resolution = 'default'
+          config.launch.pipelineEvictMs = 0
+          writePatch({ upscaler: 'off', frame_generation: 'default', frame_rate: '30', texture_detail: 'default' })
+        } else if (p === 'accuracy-first') {
+          applyQuickPerformanceProfile('accuracy')
+          return
+        } else if (p === 'balanced') {
+          applyQuickPerformanceProfile('smooth')
+          return
+        } else if (p === 'performance') {
+          config.launch.cpuCores = 'fast'
+          config.launch.deferLists = '1'
+          config.launch.submitAhead = '1'
+          config.launch.rtMinimize = 'on'
+          writePatch({ upscaler: nvidia ? 'dlss' : 'fsr', upscaler_mode: 'performance', frame_rate: '60' })
+        } else if (p === 'low-vram') {
+          config.launch.console = 'series-s'
+          config.launch.rtMinimize = 'on'
+          config.launch.pipelineEvictMs = 30000
+          writePatch({ upscaler: nvidia ? 'dlss' : 'fsr', upscaler_mode: 'balanced', texture_detail: '1 level down' })
+        } else if (p === 'experimental') {
+          config.launch.rtFastTrace = 'all'
+          config.launch.inspectorHud = true
+        }
+        drawSettingsTabContent()
+        await saveConfig(t('Profile applied'))
+        await flushSettingWrites(t('Profile applied'))
+      } else if (button.dataset.applySavedProfile) {
+        const found = (config.savedProfiles ?? []).find(p => p.id === button.dataset.applySavedProfile)
+        if (found) {
+          config.launch = { ...found.launch }
+          Object.assign(pendingSettingWrites, found.settings)
+          Object.assign(values, found.settings)
+          drawSettingsTabContent()
+          await saveConfig(found.name)
+          await flushSettingWrites(found.name)
+        }
+      } else if (button.dataset.dupSavedProfile) {
+        const found = (config.savedProfiles ?? []).find(p => p.id === button.dataset.dupSavedProfile)
+        if (found) {
+          config.savedProfiles = config.savedProfiles ?? []
+          config.savedProfiles.push({ ...found, id: `p-${Date.now()}`, name: `${found.name} (Copy)` })
+          drawSettingsTabContent()
+          await saveConfig(t('Profile duplicated'))
+        }
+      } else if (button.dataset.delSavedProfile) {
+        config.savedProfiles = (config.savedProfiles ?? []).filter(p => p.id !== button.dataset.delSavedProfile)
+        drawSettingsTabContent()
+        await saveConfig(t('Profile removed'))
       } else if (button.dataset.preset) {
         const nextPreset = button.dataset.preset as PresetId
         config.theme = buildThemeForPreset(nextPreset, config.theme)
@@ -4917,6 +5181,10 @@ function wireEvents(): void {
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
+    } else if (target.dataset.updateUrl) {
+      config.update = config.update ?? { channel: 'stable', autoCheck: true, customManifestUrl: '' }
+      config.update.customManifestUrl = target.value.trim()
+      void saveConfig(t('Update provider saved'))
     } else if (target.dataset.theme === 'sidebarGlow' && target instanceof HTMLInputElement) {
       config.theme.sidebarGlow = target.checked
       updateBrandChrome()
