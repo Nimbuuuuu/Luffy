@@ -1,3 +1,28 @@
+.vision {
+  overflow-wrap: anywhere;
+}
+
+.vision .val-kpi {
+  gap: 12px;
+}
+
+.vision .select-native {
+  width: auto;
+}
+
+.vision img {
+  max-width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+}
+
+.vision pre {
+  white-space: pre-wrap;
+  max-height: 360px;
+  overflow: auto;
+  user-select: text;
+}
+
 .val-shell {
   display: flex;
   flex-direction: column;

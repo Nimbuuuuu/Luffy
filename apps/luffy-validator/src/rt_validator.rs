@@ -123,24 +123,29 @@ fn parse_live_rt_log(path: Option<&Path>) -> (TestStatus, String) {
             format!("Could not read runtime log {}", path.display()),
         );
     };
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("ray tracing: hardware")
-        || lower.contains("ray_tracing     : hardware")
-        || lower.contains("raytracing")
-        || lower.contains("buildraytracingaccelerationstructure")
-    {
-        (
-            TestStatus::Pass,
-            "Live log confirms RT active / BVH hooks engaged".into(),
-        )
-    } else if lower.contains("ray_tracing     : off") || lower.contains("ray tracing off") {
-        (TestStatus::Fail, "Live log reported ray tracing disabled".into())
-    } else {
-        (
-            TestStatus::Unverified,
-            "Log parsed but did not contain explicit BVH/RayQuery trace lines (run Luffy.Dev.exe diagnostics build)".into(),
-        )
+    live_evidence(&text)
+}
+
+fn live_evidence(text: &str) -> (TestStatus, String) {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        let rt = value.pointer("/telemetry/rt").unwrap_or(&value["rt"]);
+        if rt["rt_enabled"] == true && rt["rt_workload_submitted"] == true && rt["rt_workload_executed"] == true {
+            return (TestStatus::Pass, "Runtime completed AS work. Shadow consumption and visual correctness remain unverified.".into());
+        }
+        if rt["rt_enabled"] == false {
+            return (TestStatus::Unverified, "Runtime RT was disabled for this capture.".into());
+        }
     }
+    (TestStatus::Unverified, "No completed runtime AS work verified. Supply a Vision frame JSON or report.json with --log.".into())
+}
+
+#[test]
+fn live_rt_needs_execution_evidence() {
+    for input in ["ray tracing: hardware", "RayTracing unsupported", "BuildRaytracingAccelerationStructure",
+        r#"{"rt":{"rt_enabled":true,"rt_workload_submitted":true}}"#] {
+        assert_eq!(live_evidence(input).0, TestStatus::Unverified);
+    }
+    assert_eq!(live_evidence(r#"{"rt":{"rt_enabled":true,"rt_workload_submitted":true,"rt_workload_executed":true}}"#).0, TestStatus::Pass);
 }
 
 struct GpuRtResult {

@@ -201,7 +201,7 @@ pub(crate) const FAST_FP: u32 = 512;
 
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass.
+/// - unset: all cleanup passes with precise float and legacy multiply semantics.
 /// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -230,8 +230,8 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// Approximate float lowering requires an explicit mask. Use precise math for
+/// missing or malformed settings.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -240,7 +240,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
-    parsed.map_or(all, |n| n & all)
+    parsed.map_or(bitcode::opt::ALL, |n| n & all)
 }
 
 pub(super) fn shadow_tiled_pairs() -> bool {
@@ -262,9 +262,9 @@ thread_local! {
 
 #[cfg(test)]
 #[test]
-fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
-    assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
+fn fast_legacy_mul_requires_opt_in() {
+    assert_eq!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
+    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
     assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("256")), FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("0")), 0);
@@ -273,9 +273,9 @@ fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
 
 #[cfg(test)]
 #[test]
-fn fast_fp_is_on_by_default_and_can_be_disabled() {
-    assert_ne!(parse_shader_opt(None) & FAST_FP, 0);
-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
+fn fast_fp_requires_opt_in() {
+    assert_eq!(parse_shader_opt(None) & FAST_FP, 0);
+    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
     assert_eq!(parse_shader_opt(Some("0x200")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);

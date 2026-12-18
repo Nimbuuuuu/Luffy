@@ -12,6 +12,7 @@ name = "luffy-validator"
 path = "src/main.rs"
 
 [dependencies]
+serde_json = "1"
 larp-core.workspace = true
 larp-formats.workspace = true
 larp-game.workspace = true

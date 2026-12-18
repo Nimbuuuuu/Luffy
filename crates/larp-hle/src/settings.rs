@@ -962,7 +962,9 @@ unsafe fn settle_output(
                 run.fell_back = true;
             }
         }
-        if run.fell_back {
+        // Back buffers and the UI plane are allocated once. A later settings apply
+        // can restore a different saved mode, even for a listed resolution.
+        if run.fell_back || (!first && run.size.0 != 0 && run.size.1 != 0) {
             write(block, width_at, Kind::U32, f64::from(run.size.0));
             write(block, height_at, Kind::U32, f64::from(run.size.1));
         }
@@ -1369,6 +1371,15 @@ mod tests {
             (run.size, run.fell_back, size(b)),
             ((2560, 1600), false, (2560, 1600))
         );
+
+        for initial in [(1280, 720), (1664, 936), (2560, 1600), (3840, 2160)] {
+            let mut run = RunOutput { size: (0, 0), fell_back: false };
+            put(b, initial);
+            unsafe { settle_output(b, (width_at, height_at), true, &mut run, || true) };
+            put(b, (1920, 1080));
+            unsafe { settle_output(b, (width_at, height_at), false, &mut run, || panic!("asked twice")) };
+            assert_eq!(size(b), initial);
+        }
 
         // A listed size: the patches are not asked about.
         let mut run = RunOutput {

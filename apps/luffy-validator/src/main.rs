@@ -12,6 +12,7 @@ mod profiles;
 mod regression;
 mod report;
 mod rt_validator;
+mod vision;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -53,6 +54,8 @@ impl From<CliMode> for ValidatorMode {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Analyze the latest complete pair of local Vision captures.
+    Vision { dir: PathBuf },
     /// Run full validator suite (graphics, DXR, pipelines, memory, performance).
     Run {
         #[arg(long, value_enum, default_value_t = CliMode::Standalone)]
@@ -188,6 +191,15 @@ enum Cmd {
     },
     /// Plan or execute isolated benchmark matrix across resolutions, consoles, RT and upscalers.
     Matrix {
+        /// Launch exactly one isolated gameplay run using an ID from --full-plan --json.
+        #[arg(long, requires_all = ["runtime_exe", "game_dir", "session_dir"], conflicts_with_all = ["execute", "full_plan"])]
+        live_cell: Option<String>,
+        /// Fresh data and paired cold/warm caches for this session. Kept after the run.
+        #[arg(long, requires = "live_cell")]
+        session_dir: Option<PathBuf>,
+        /// Maximum live runtime, including startup. The child is stopped at the deadline.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        seconds: u64,
         #[arg(long)]
         execute: bool,
         #[arg(long)]
@@ -230,6 +242,7 @@ enum TemplateKind {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Some(Cmd::Vision { dir }) => vision::analyze(&dir),
         None => run_suite(
             ValidatorMode::StandaloneGpu,
             false,
@@ -472,9 +485,13 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some(Cmd::Matrix { execute, full_plan, runtime_exe, game_dir, json }) => {
-            let ctx = GpuCtx::new(false)?;
-            let rep = matrix::run_matrix(&ctx, execute, full_plan, runtime_exe.as_deref(), game_dir.as_deref());
+        Some(Cmd::Matrix { execute, full_plan, runtime_exe, game_dir, live_cell, session_dir, seconds, json }) => {
+            let rep = if let Some(id) = live_cell {
+                matrix::run_live_cell(&id, &runtime_exe.unwrap(), &game_dir.unwrap(), &session_dir.unwrap(), seconds)?
+            } else {
+                let ctx = GpuCtx::new(false)?;
+                matrix::run_matrix(&ctx, execute, full_plan, runtime_exe.as_deref(), game_dir.as_deref())
+            };
             if json {
                 println!("{}", rep.to_json().to_pretty());
             } else {
@@ -730,7 +747,7 @@ fn run_suite(
              Adapter      : {} ({})\n\
              DXR          : {}\n\
              Graphics     : {} pass, {} fail, {} unverified\n\
-             Ray Tracing  : req={} sup={} act={} val={}\n\
+             Ray Tracing  : req={} sup={} synthetic_active={} synthetic_validated={}\n\
              VRAM         : {:.1} MiB used / {:.1} MiB DXGI budget (stress: {:?})\n\
              Performance  : {:?} | {}",
             rep.host.timestamp_utc,

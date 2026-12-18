@@ -428,7 +428,7 @@ th,td{{border-bottom:1px solid #2b2621;padding:8px;text-align:left}} th{{color:#
 <p>Run ID: <b>{id}</b> | Mode: <b>{mode}</b> | Adapter: <b>{adapter}</b> | Driver: <b>{drv}</b> | Commit: <b>{git}</b> | {dxr}</p>
 <div class="grid">
   <div class="card"><div>Graphics Checks</div><h2>{gp} Pass / {gf} Fail / {gu} Unverified</h2></div>
-  <div class="card"><div>Ray Tracing State</div><h2>Req:{rq} Sup:{sp} Act:{ac} Val:{va}</h2></div>
+  <div class="card"><div>Synthetic DXR test</div><h2>Req:{rq} Sup:{sp} Act:{ac} Val:{va}</h2></div>
   <div class="card"><div>VRAM / DXGI Budget</div><h2>{vu:.0} / {vb:.0} MiB</h2><div class="bar-wrap"><div class="bar-fill"></div></div></div>
   <div class="card"><div>Performance (33.33ms Target)</div><h2>{fps}</h2><div>{bn}</div></div>
 </div>

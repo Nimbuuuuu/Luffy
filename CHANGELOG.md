@@ -1,5 +1,21 @@
 # Changelog
 
+## Luffy v3 (`3.0.0`) — Fidelity Recovery, Luffy Vision, Local MCP & Signed Updater
+
+### Ray Tracing, Shadow & Temporal Rendering Fixes
+- **Acceleration structure placement & scratch fallback (`crates/larp-gpu/src/rt.rs`):** Computed geometry signatures during prebuild (including pending transforms), requested full placement for incompatible updates, preserved mixed-batch order between BLAS and TLAS groups, and added aligned layer scratch fallback (`resolve_scratch_allocation`) so downgraded updates no longer drop casters.
+- **RT verification diagnostics (`crates/larp-gpu/src/rt.rs`):** Added `RtDiagnosticsSnapshot` (`rt_diagnostics_snapshot()`) distinguishing hardware DXR tier, RT requested/enabled, AS build/update submission, host execution, and output consumption.
+- **Temporal history resets & upscaler isolation (`crates/larp-gpu/src/dlss.rs`, `fsr.rs`, `xess.rs`):** Enforced consecutive-dispatch history tracking (`reset_history`), restricted `NGX.negate_jitter` to DLSS only, and cleared stale `SIZES` on context destruction.
+
+### Luffy Vision & Local Stdio MCP Bridge
+- **Opt-in rolling capture (`crates/larp-gpu/src/capture/vision.rs`):** Added asynchronous D3D12 readback with configurable intervals (`0` manual, `1s`, `3s`, `5s` default, `10s`, `30s`), configurable hotkeys (`F1`–`F12`, default `F8`), 6-frame consecutive motion sequences, bounded ring retention (`1`–`120` frames, max `512 MiB`), and `8x8` anomaly probing.
+- **Read-only stdio MCP server (`apps/luffy-vision/` -> `luffy-vision.exe`):** Exposes 17 read-only diagnostic tools (`get_runtime_status`, `get_effective_settings`, `get_current_frame`, `get_recent_frames`, `get_frame_telemetry`, `get_shadow_diagnostics`, `get_rt_diagnostics`, `get_pipeline_status`, `get_gpu_memory_status`, `get_render_pass_timings`, `get_recent_anomalies`, `get_runtime_logs`, `get_resource_metadata`, `get_shader_metadata`, `capture_diagnostic_bundle`, `compare_captured_frames`, `get_build_information`) with strict field allowlisting and explicit `--allow-images` consent gating. See [Z3_MCP_SETUP.md](Z3_MCP_SETUP.md) and [Z3_VISION_ARCHITECTURE.md](Z3_VISION_ARCHITECTURE.md).
+
+### WaveLauncher v3, Onboarding Tutorial & Signed Updater
+- **Interactive 5-step onboarding tutorial (`launcher/src/tutorial.ts`):** Auto-opens once on first launch and can be replayed anytime via the `Tutorial` button in the top bar, walking users through Game & Paths, Graphics Profiles & Calibration, Luffy Vision & MCP, and Validator/Play.
+- **Vision tab & Graphics Profiles (`launcher/src/vision.ts`, `launcher/src/main.ts`):** Added Vision monitoring/capture/sequence/MCP controls, 8 graphics profiles (including Series S/X Reference, Accuracy, Performance, and Color Calibration), and full 12-locale UI support.
+- **Signed incremental updater (`launcher/src-tauri/src/updater/signed.rs`, `scripts/sign-luffy-manifest.mjs`):** Added Ed25519 signed release manifest verification, per-file SHA-256 incremental diffing, resumable HTTP range downloads, and atomic staged rollback.
+
 ## Luffy Performance Reconstruction & Progressive Pipeline Residency (`devlopment`)
 
 ### Shader Precision, Phone Camera Readback Sync, Wide-Tile Shadows & Low-Percentile Stutter Fixes (`devlopment`)

@@ -12,6 +12,7 @@ mod save_import;
 mod settings;
 mod updater;
 mod validator;
+mod vision;
 
 use std::{
     fs,
@@ -263,24 +264,38 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    Ok(updater::UpdateInfo {
-        current_version: updater::CURRENT_VERSION.to_owned(),
-        latest_version: updater::CURRENT_VERSION.to_owned(),
-        update_available: false,
-        release_name: format!("v{}", updater::CURRENT_VERSION),
-        release_url: String::new(),
-        notes: String::new(),
-        asset_url: None,
-        asset_size: None,
-        checksums_url: None,
-        source: "Local".to_owned(),
+async fn check_update(
+    state: State<'_, Launcher>,
+    channel: Option<String>,
+    custom_manifest_url: Option<String>,
+    larp_exe: Option<PathBuf>,
+) -> Reply<updater::UpdateInfo> {
+    let base = state.base.clone();
+    let chan = updater::ReleaseChannel::parse(channel.as_deref().unwrap_or_default());
+    async_runtime::spawn_blocking(move || {
+        let root = larp_exe.as_deref().and_then(Path::parent).unwrap_or(&base);
+        reply(updater::check_with_channel(Some(root), chan, custom_manifest_url.as_deref()))
     })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn verify_installation(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+) -> Reply<updater::InstallHealthReport> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(updater::verify_installation(&base, &larp_exe)))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
-    Ok(Vec::new())
+    async_runtime::spawn_blocking(|| reply(updater::previous_releases()))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -289,6 +304,8 @@ async fn install_update(
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
     version: Option<String>,
+    expected_version: Option<String>,
+    repair: Option<bool>,
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
@@ -302,7 +319,7 @@ async fn install_update(
                 "Stop Luffy before installing an update"
             );
             freeze_for_update(&state.settings_io, || {
-                updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
+                updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref(), expected_version.as_deref(), repair.unwrap_or(false))
             })
         })())
     })
@@ -350,6 +367,18 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
         return Err("Stop the current operation before importing saves.".into());
     }
     reply(save_import::import_saves(&source, &data_dir))
+}
+
+#[tauri::command]
+async fn vision_action(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    action: vision::Action,
+) -> Reply<serde_json::Value> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(vision::run(&base, &larp_exe, action)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -709,6 +738,9 @@ fn main() {
                 app.path().app_config_dir()?
             };
             let webview_data = base.join("webview");
+            if let Ok(config) = Config::load(&base) {
+                vision::disarm(&config.paths.larp_exe);
+            }
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
                 base,
@@ -754,6 +786,7 @@ fn main() {
             install_runtimes,
             import_runtime,
             check_update,
+            verify_installation,
             previous_releases,
             install_update,
             open_logs,
@@ -769,6 +802,7 @@ fn main() {
             find_saves,
             import_saves,
             validator_profiles,
+            vision_action,
             validator_start,
             validator_stop,
             validator_auto_discover,

@@ -654,6 +654,172 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
 
 static TIER: AtomicU64 = AtomicU64::new(0);
 
+/// Cumulative RT diagnostics counters (never reset by `report()`), used by Luffy Vision and Validator.
+const L_BLAS_BUILDS: usize = 0;
+const L_BLAS_UPDATES: usize = 1;
+const L_TLAS_BUILDS: usize = 2;
+const L_REHYDRATES: usize = 3;
+const L_UPDATES_DOWNGRADED: usize = 4;
+const L_SCRATCH_RECOVERED: usize = 5;
+const L_HOST_TLAS_BOUND: usize = 6;
+const L_WALKER_BOUND: usize = 7;
+const L_TLAS_UPDATES: usize = 8;
+static RT_LIFETIME: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+// One signal per queue is enough for session-level evidence. A binding does
+// not prove a query ran. These fences cover AS writes only, including copies.
+static FIRST_WRITE: [OnceLock<(ID3D12Fence, u64)>; 2] = [const { OnceLock::new() }; 2];
+
+pub(crate) fn submitted(queue: usize, fence: &ID3D12Fence, value: u64) {
+    FIRST_WRITE[queue].get_or_init(|| (fence.clone(), value));
+}
+
+fn write_completed(signal: u64, completed: u64) -> bool {
+    signal != 0 && completed != u64::MAX && completed >= signal
+}
+
+#[cfg(feature = "diagnostics")]
+fn query_lanes() -> Option<u64> {
+    if !larp_shader::emit::sites::counted() {
+        return None;
+    }
+    let ready = made()?;
+    let mut lanes = 0;
+    use larp_shader::emit::sites::{RT_COUNTS, sites_listed};
+    for site in 0..sites_listed().min(RT_COUNTS as usize / 4) {
+        if larp_shader::emit::sites::has_body(site) {
+            // SAFETY: persistent mapped counters in Ready. The first dword
+            // per instrumented site counts traced lanes, with 32-bit wrap.
+            let ptr = ready.counts_data as *const u32;
+            lanes += u64::from(unsafe { ptr.add(4 * site).read_volatile() });
+        }
+    }
+    Some(lanes)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RtProgramSample {
+    shader_hash: String,
+    host_bindings: u64,
+    empty_bindings: u64,
+    dropped: u64,
+    walks: u64,
+}
+
+// Sample the existing counters without resetting the diagnostics report window.
+fn program_samples() -> Vec<RtProgramSample> {
+    let mut programs = Vec::new();
+    for (k, counters) in P.iter().enumerate() {
+        let values = counters.each_ref().map(|c| c.load(Ordering::Relaxed));
+        if values != [0; 4] && let Some(hash) = larp_shader::emit::sites::program_hash(k) {
+            programs.push(RtProgramSample {
+                shader_hash: format!("{hash:016x}"),
+                host_bindings: values[P_BOUND_HOST],
+                empty_bindings: values[P_BOUND_EMPTY],
+                dropped: values[P_DROPPED],
+                walks: values[P_WALKS_BOUND],
+            });
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    for (hash, values) in DECLARED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        programs.push(RtProgramSample {
+            shader_hash: hash.clone(),
+            host_bindings: values[P_BOUND_HOST],
+            empty_bindings: values[P_BOUND_EMPTY],
+            dropped: values[P_DROPPED],
+            walks: 0,
+        });
+    }
+    programs
+}
+
+/// Structured ray-tracing verification snapshot distinguishing hardware support, requested/enabled
+/// state, AS build/update submission, host execution, and output consumption.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct RtDiagnosticsSnapshot {
+    pub hardware_rt_supported: Option<bool>,
+    pub dxr_tier: u64,
+    pub rt_requested: bool,
+    pub rt_enabled: bool,
+    pub rt_workload_submitted: bool,
+    pub rt_workload_executed: bool,
+    pub rt_output_consumed: Option<bool>,
+    pub rt_visual_verified: Option<bool>,
+    pub inline_query_lanes_sample: Option<u64>,
+    pub blas_table_generation: u64,
+    pub programs_since_report: Vec<RtProgramSample>,
+    pub blas_builds_total: u64,
+    pub blas_updates_total: u64,
+    pub tlas_builds_total: u64,
+    pub tlas_updates_total: u64,
+    pub rehydrates_total: u64,
+    pub updates_downgraded_total: u64,
+    pub scratch_shortfalls_recovered_total: u64,
+    pub host_tlas_bindings_total: u64,
+    pub walker_bindings_total: u64,
+    pub structures_alive: usize,
+    pub top_levels_alive: usize,
+    pub as_memory_bytes: u64,
+}
+
+/// Returns a point-in-time ray-tracing verification snapshot.
+pub fn rt_diagnostics_snapshot() -> RtDiagnosticsSnapshot {
+    let tier = TIER.load(Ordering::Relaxed);
+    let rt_requested = !off();
+    let rt_enabled = is_active();
+    let blas_builds_total = RT_LIFETIME[L_BLAS_BUILDS].load(Ordering::Relaxed);
+    let blas_updates_total = RT_LIFETIME[L_BLAS_UPDATES].load(Ordering::Relaxed);
+    let tlas_builds_total = RT_LIFETIME[L_TLAS_BUILDS].load(Ordering::Relaxed);
+    let tlas_updates_total = RT_LIFETIME[L_TLAS_UPDATES].load(Ordering::Relaxed);
+    let rehydrates_total = RT_LIFETIME[L_REHYDRATES].load(Ordering::Relaxed);
+    let updates_downgraded_total = RT_LIFETIME[L_UPDATES_DOWNGRADED].load(Ordering::Relaxed);
+    let scratch_shortfalls_recovered_total = RT_LIFETIME[L_SCRATCH_RECOVERED].load(Ordering::Relaxed);
+    let host_tlas_bindings_total = RT_LIFETIME[L_HOST_TLAS_BOUND].load(Ordering::Relaxed);
+    let walker_bindings_total = RT_LIFETIME[L_WALKER_BOUND].load(Ordering::Relaxed);
+    let (structures_alive, as_memory_bytes, top_levels_alive) = map_read().as_ref().map_or((0, 0, 0), |m| {
+        (
+            m.len(),
+            m.values().map(|s| s.size).sum::<u64>(),
+            m.values().filter(|s| s.top).count(),
+        )
+    });
+    let mut writes = FIRST_WRITE.iter().filter_map(OnceLock::get).peekable();
+    let rt_workload_submitted = writes.peek().is_some();
+    let rt_workload_executed = writes.any(|(fence, value)| {
+        // SAFETY: the saved fence remains live. Device removal returns u64::MAX.
+        write_completed(*value, unsafe { fence.GetCompletedValue() })
+    });
+    RtDiagnosticsSnapshot {
+        hardware_rt_supported: READY.get().map(|_| tier >= D3D12_RAYTRACING_TIER_1_1.0 as u64),
+        dxr_tier: tier,
+        rt_requested,
+        rt_enabled,
+        rt_workload_submitted,
+        rt_workload_executed,
+        rt_output_consumed: None,
+        rt_visual_verified: None,
+        #[cfg(feature = "diagnostics")]
+        inline_query_lanes_sample: query_lanes(),
+        #[cfg(not(feature = "diagnostics"))]
+        inline_query_lanes_sample: None,
+        blas_table_generation: BOTTOMS.load(Ordering::Acquire),
+        programs_since_report: program_samples(),
+        blas_builds_total,
+        blas_updates_total,
+        tlas_builds_total,
+        tlas_updates_total,
+        rehydrates_total,
+        updates_downgraded_total,
+        scratch_shortfalls_recovered_total,
+        host_tlas_bindings_total,
+        walker_bindings_total,
+        structures_alive,
+        top_levels_alive,
+        as_memory_bytes,
+    }
+}
+
 const C_BUILDS: usize = 0;
 const C_UPDATES: usize = 1;
 const C_REHYDRATES: usize = 2;
@@ -785,7 +951,7 @@ fn count(hash: &str, what: usize) {
         }
     }
 }
-/// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
+/// High-water mark for layer scratch in a single batch.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
@@ -1415,6 +1581,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             None => pool,
         };
         count(hash, P_BOUND_HOST);
+        RT_LIFETIME[L_HOST_TLAS_BOUND].fetch_add(1, Ordering::Relaxed);
         return Some((s.gpu, array));
     }
     // A top level in the title's structure memory whose first build has not been recorded
@@ -2212,6 +2379,7 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    RT_LIFETIME[L_WALKER_BOUND].fetch_add(1, Ordering::Relaxed);
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -2306,12 +2474,12 @@ struct Job {
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    geom_sig: u64,
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
     /// (a prebuilt structure, in a [`Slab`]).
-    block: Option<ID3D12Resource>,
-    /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
-    /// taken for ([`placed`]).
-    span: Option<(Arc<Span>, u64)>,
+    block: Option<(ID3D12Resource, u64)>,
+    /// Tiles held for a reserved block.
+    span: Option<Arc<Span>>,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2362,7 +2530,13 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
             let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                .then(|| {
+                    map_read()
+                        .as_ref()
+                        .and_then(|m| m.get(&dest))
+                        .filter(|s| update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, job.flags, job.geom_sig))
+                        .map(|s| s.size)
+                })
                 .flatten();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
@@ -2372,8 +2546,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
             if let Placement::Block(block, span) = placement {
-                job.block = Some(block);
-                job.span = span.map(|s| (s, need));
+                job.block = Some((block, need));
+                job.span = span;
             }
             job.scratch = Some(scratch);
             jobs.push(job);
@@ -2779,6 +2953,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         instances: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+        geom_sig: 0,
         block: None,
         span: None,
         scratch: None,
@@ -2861,6 +3036,9 @@ fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    // Include pending transforms when choosing the destination size. An
+    // incompatible update needs a full-sized placement even before recording.
+    job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
@@ -3492,7 +3670,16 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        // Instance translation needs the BLAS mappings made by preceding
+        // builds. A barrier between DXR calls alone cannot fix a stale table.
+        let mut passes = false;
+        for_each_level(jobs, |job| job.top, |group, first| {
+            if !first {
+                // SAFETY: open list. The guest scratch can alias across groups.
+                unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            }
+            passes |= record_jobs(ready, l, group, rehydrate);
+        });
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -3501,6 +3688,28 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+fn for_each_level<T>(jobs: Vec<T>, top: impl Fn(&T) -> bool, mut record: impl FnMut(Vec<T>, bool)) {
+    if jobs.is_empty() {
+        return;
+    }
+    let mut level = top(&jobs[0]);
+    if jobs.iter().all(|j| top(j) == level) {
+        record(jobs, true);
+        return;
+    }
+    let mut first = true;
+    let mut group = Vec::new();
+    for job in jobs {
+        if top(&job) != level {
+            record(std::mem::take(&mut group), first);
+            first = false;
+            level = !level;
+        }
+        group.push(job);
+    }
+    record(group, first);
 }
 
 /// Takes the next entry for a job index from an index-sorted table list.
@@ -3577,6 +3786,22 @@ mod indexed_table_tests {
             );
         }
     }
+}
+
+/// Resolves scratch placement for a host acceleration-structure build or update.
+/// Returns `(Ok(title_offset) | Err(layer_scratch_offset), scratch_shortfall_recovered)`.
+/// Short guest ranges use the same per-batch scratch as rehydrates.
+fn resolve_scratch_allocation(
+    job_scratch: Option<(u64, u64)>,
+    need: u64,
+    scratch_len: &mut u64,
+) -> (Result<u64, u64>, bool) {
+    if let Some((at, range)) = job_scratch && range >= need {
+        return (Ok(at), false);
+    }
+    let at = *scratch_len;
+    *scratch_len += need.max(1).next_multiple_of(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64);
+    (Err(at), job_scratch.is_some())
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
@@ -3747,7 +3972,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
+    // offset in it, for a rehydrate or a short title range).
     let mut build_memory = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
@@ -3791,7 +4016,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 )
             });
             let mut flags = job.flags;
-            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
+            let geom_sig = job.geom_sig;
             let update = flags & 0x20 != 0;
             if update
                 && !mapped
@@ -3799,6 +4024,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
             {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                RT_LIFETIME[L_UPDATES_DOWNGRADED].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
             let updating = flags & 0x20 != 0;
@@ -3820,7 +4046,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // enough (the console's rehydrate is in place too, at the same address), else into
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
-                Some(block) => Some((block.clone(), job.dest, None)),
+                Some((block, _)) => Some((block.clone(), job.dest, None)),
                 None => match mapped.filter(|s| {
                     s.0 == job.top && s.5.as_ref().is_some_and(|l| updating || l.len >= info.ResultDataMaxSizeInBytes)
                 }) {
@@ -3838,15 +4064,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
-            if updating && !m.get(&job.dest).is_some_and(|s| s.gpu == gpu && s.top == job.top && s.updatable) {
+            if updating && !m.get(&job.dest).is_some_and(|s| {
+                s.gpu == gpu && update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, flags, geom_sig)
+            }) {
                 gone(m, job.dest);
                 continue;
             }
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
+            // A structure may have changed since placement. Respect the checked
+            // range in committed blocks as well as sparse ones.
+            if let Some((_, spanned)) = &job.block {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
@@ -3856,21 +4082,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            let scratch = match job.scratch {
-                // (an update the layer makes a full build needs the full build's scratch, more
-                // than the title gave it)
-                Some((_, range)) if need > range => {
-                    C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
-                    continue;
-                }
-                Some((at, _)) => Ok(at),
-                None => {
-                    let at = scratch_len;
-                    scratch_len += need.max(1).next_multiple_of(256);
-                    Err(at)
-                }
-            };
+            let (scratch, shortfall) = resolve_scratch_allocation(job.scratch, need, &mut scratch_len);
+            if shortfall {
+                C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+            }
             // Record the structure's size independently of its reusable backing capacity.
             let size = if updating {
                 m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size)
@@ -3880,7 +4095,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             build_memory.push((scratch, need, size));
             l.keep(&resource);
             collect_build_resource(&mut build_resources, &resource);
-            let span = job.span.as_ref().map(|s| s.0.clone());
+            let span = job.span.clone();
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
             // should its memory be taken back first)
@@ -4032,7 +4247,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
+    // The layer's scratch, for rehydrates and short guest allocations.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
@@ -4107,6 +4322,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            let job = &jobs[*k];
+            let counter = match (rehydrate, job.top, desc.SourceAccelerationStructureData != 0) {
+                (true, ..) => L_REHYDRATES,
+                (_, true, true) => L_TLAS_UPDATES,
+                (_, true, false) => L_TLAS_BUILDS,
+                (_, false, true) => L_BLAS_UPDATES,
+                (_, false, false) => L_BLAS_BUILDS,
+            };
+            RT_LIFETIME[counter].fetch_add(1, Ordering::Relaxed);
+            if at.is_err() && job.scratch.is_some() {
+                RT_LIFETIME[L_SCRATCH_RECOVERED].fetch_add(1, Ordering::Relaxed);
+            }
         }
         // Scoped to the built structures (and the layer's scratch, when ours):
         // their writes are what later ray tracing and copies read.
@@ -5786,7 +6013,7 @@ pub(crate) fn report(frames: f64) {
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
-         {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
+         {alive} ({tops} top levels), {:.1} MB; the layer's scratch at most {:.1} MB a batch; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
          {} of which leaf opaque and geometry not {} and geometry opaque and leaf not {}, naming no geometry {}; \
@@ -5940,9 +6167,8 @@ pub(crate) fn report(frames: f64) {
              builds and copies refused: the host's size larger than the range the title gave {:.2} (must be 0), at an \
              address in no range the title handed out {:.2}; frees of an address neither a range of the arena nor \
              a block {:.2}; structure buffers kept aside for meeting streamed memory's range {:.2}, met it when it \
-             was reserved {} (must be 0); the title's failed allocations {}; builds refused for their scratch in \
-             the title's buffer: none named {:.2}, not memory the card owns {:.2}, smaller than the host's need \
-             {:.2}, a host address not on 256 bytes {:.2} (all must be 0)",
+             was reserved {} (must be 0); the title's failed allocations {}; title scratch: none named {:.2}, \
+             not memory the card owns {:.2}, fallback requested {:.2}, a host address not on 256 bytes {:.2}",
             mb(arena_bytes),
             mb(other_bytes),
             per(C_BLOCKS_MADE),
@@ -6532,5 +6758,62 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn mixed_levels_refresh_instance_tables_in_guest_order() {
+        let mut recorded = Vec::new();
+        let mut collect = |batch, first| recorded.push((batch, first));
+        for_each_level(vec![], |v: &bool| *v, &mut collect);
+        for_each_level(vec![false, false, true, true, false, true], |v| *v, &mut collect);
+        for_each_level(vec![false, false], |v| *v, &mut collect);
+        assert_eq!(recorded, [
+            (vec![false, false], true),
+            (vec![true, true], false),
+            (vec![false], false),
+            (vec![true], false),
+            (vec![false, false], true),
+        ]);
+    }
+
+    #[test]
+    fn recorded_bindings_never_assert_visual_verification() {
+        let sample = RtDiagnosticsSnapshot {
+            host_tlas_bindings_total: 2,
+            walker_bindings_total: 1,
+            top_levels_alive: 1,
+            ..Default::default()
+        };
+        let report = serde_json::to_value(sample).unwrap();
+        assert_eq!(report["rt_workload_submitted"], false);
+        assert_eq!(report["rt_workload_executed"], false);
+        assert!(report["rt_output_consumed"].is_null());
+        assert!(report["rt_visual_verified"].is_null());
+    }
+
+    #[test]
+    fn as_completion_requires_a_real_signal_and_live_device() {
+        assert!(!write_completed(0, 0));
+        assert!(!write_completed(8, 7));
+        assert!(write_completed(8, 8));
+        assert!(write_completed(8, 10));
+        assert!(!write_completed(8, u64::MAX));
+    }
+
+    #[test]
+    fn scratch_shortfall_falls_back_to_layer_scratch_instead_of_dropping_as() {
+        let mut scratch_len = 512u64;
+        // Sufficient title scratch keeps Ok(offset) without shortfall.
+        assert_eq!(resolve_scratch_allocation(Some((128, 4096)), 2048, &mut scratch_len), (Ok(128), false));
+        assert_eq!(scratch_len, 512);
+
+        // Downgraded update needing 65536 bytes when title only provided 4096 bytes
+        // must recover via layer scratch (Err(512)) instead of dropping the AS.
+        assert_eq!(resolve_scratch_allocation(Some((128, 4096)), 65536, &mut scratch_len), (Err(512), true));
+        assert_eq!(scratch_len, 512 + 65536);
+
+        // Rehydrate / None allocates from layer scratch aligned to 256 bytes.
+        assert_eq!(resolve_scratch_allocation(None, 300, &mut scratch_len), (Err(512 + 65536), false));
+        assert_eq!(scratch_len, 512 + 65536 + 512);
     }
 }

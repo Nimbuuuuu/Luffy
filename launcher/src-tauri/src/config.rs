@@ -151,6 +151,19 @@ pub struct LaunchOptions {
     pub hitch_threshold_ms: Option<u16>,
     pub inspector_hud: bool,
     pub inspector_anomalies: bool,
+    // Post-presentation color & calibration (neutral defaults = bypassed)
+    pub color_brightness: f32,
+    pub color_contrast: f32,
+    pub color_saturation: f32,
+    pub color_gamma: f32,
+    pub color_exposure: f32,
+    pub color_temperature: f32,
+    pub color_tint: f32,
+    pub color_vibrance: f32,
+    pub color_black_level: f32,
+    pub color_white_level: f32,
+    pub color_sharpen: f32,
+    pub pipeline_evict_ms: Option<u32>,
 }
 
 impl Default for LaunchOptions {
@@ -222,6 +235,18 @@ impl Default for LaunchOptions {
             hitch_threshold_ms: None,
             inspector_hud: false,
             inspector_anomalies: false,
+            color_brightness: 0.0,
+            color_contrast: 1.0,
+            color_saturation: 1.0,
+            color_gamma: 1.0,
+            color_exposure: 0.0,
+            color_temperature: 0.0,
+            color_tint: 0.0,
+            color_vibrance: 0.0,
+            color_black_level: 0.0,
+            color_white_level: 1.0,
+            color_sharpen: 0.0,
+            pipeline_evict_ms: None,
         }
     }
 }
@@ -301,6 +326,48 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
 ];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SavedProfile {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub launch: LaunchOptions,
+    pub settings: settings::Values,
+}
+
+impl Default for SavedProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            description: String::new(),
+            launch: LaunchOptions::default(),
+            settings: settings::Values::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdatePreferences {
+    pub channel: String,
+    pub auto_check: bool,
+    pub interval_hours: u16,
+    pub custom_manifest_url: String,
+}
+
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            channel: "stable".into(),
+            auto_check: true,
+            interval_hours: 6,
+            custom_manifest_url: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     #[serde(rename = "configVersion", default)]
@@ -310,6 +377,10 @@ pub struct Config {
     pub theme: Theme,
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(rename = "savedProfiles", default)]
+    pub saved_profiles: Vec<SavedProfile>,
+    #[serde(default)]
+    pub update: UpdatePreferences,
 }
 
 pub const CURRENT_CONFIG_VERSION: u32 = 1;
@@ -322,6 +393,8 @@ impl Default for Config {
             launch: LaunchOptions::default(),
             theme: Theme::default(),
             language: default_language(),
+            saved_profiles: Vec::new(),
+            update: UpdatePreferences::default(),
         }
     }
 }
@@ -707,6 +780,51 @@ impl Config {
             options.hitch_threshold_ms.is_none_or(|v| v <= 2000),
             "Hitch diagnostic threshold must be 2000 ms or less"
         );
+        for (label, value, min, max) in [
+            ("Brightness", options.color_brightness, -0.5, 0.5),
+            ("Contrast", options.color_contrast, 0.5, 1.5),
+            ("Saturation", options.color_saturation, 0.0, 2.0),
+            ("Display gamma", options.color_gamma, 0.5, 2.0),
+            ("Exposure", options.color_exposure, -2.0, 2.0),
+            ("Color temperature", options.color_temperature, -1.0, 1.0),
+            ("Color tint", options.color_tint, -1.0, 1.0),
+            ("Vibrance", options.color_vibrance, -1.0, 1.0),
+            ("Black level", options.color_black_level, -0.1, 0.1),
+            ("White level", options.color_white_level, 0.8, 1.2),
+            ("Post sharpening", options.color_sharpen, 0.0, 1.0),
+        ] {
+            ensure!(
+                value.is_finite() && (min..=max).contains(&value),
+                "{label} must be between {min} and {max}"
+            );
+        }
+        ensure!(
+            options.pipeline_evict_ms.is_none_or(|v| v == 0 || (5_000..=3_600_000).contains(&v)),
+            "Pipeline eviction idle time must be 0 (off) or between 5000 and 3600000 ms"
+        );
+        ensure!(
+            matches!(self.update.channel.as_str(), "stable" | "rc" | "dev"),
+            "Choose a supported update channel"
+        );
+        ensure!(
+            (1..=168).contains(&self.update.interval_hours),
+            "Update interval must be between 1 and 168 hours"
+        );
+        ensure!(
+            self.update.custom_manifest_url.is_empty()
+                || self.update.custom_manifest_url.starts_with("https://"),
+            "Custom update manifest URL must use HTTPS"
+        );
+        ensure!(
+            self.saved_profiles.len() <= 64,
+            "At most 64 saved custom profiles are supported"
+        );
+        for profile in &self.saved_profiles {
+            ensure!(
+                !profile.id.trim().is_empty() && !profile.name.trim().is_empty(),
+                "Saved custom profile must have a name"
+            );
+        }
         Ok(())
     }
 }

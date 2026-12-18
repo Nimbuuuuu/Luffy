@@ -37,12 +37,10 @@ pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -
 fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
     let client = http_client(Duration::from_secs(20))?;
     let mut request = client.get(format!("{}{suffix}", source.api()));
-    if source == Source::GitHub {
+    {
         request = request
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-    } else {
-        request = request.header("Accept", "application/json");
     }
     let name = source.name();
     let response = request
@@ -57,12 +55,22 @@ fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
         .with_context(|| format!("Parsing {name} release metadata"))
 }
 
-fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
+fn info(
+    source: Source,
+    release: GitHubRelease,
+    requested: Option<&str>,
+    channel: ReleaseChannel,
+) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
-    ensure!(
-        !release.draft && !release.prerelease && stable(tag).is_some(),
-        "Expected a stable release"
-    );
+    ensure!(!release.draft, "Expected a published release");
+    if channel == ReleaseChannel::Stable {
+        ensure!(
+            !release.prerelease && stable(tag).is_some(),
+            "Expected a stable release"
+        );
+    } else {
+        ensure!(parse_semver(tag).is_some(), "Invalid release tag");
+    }
     if let Some(expected) = requested {
         ensure!(
             tag == expected,
@@ -73,31 +81,43 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
     let page = source.page();
     let release_url = format!("{page}/tag/{tag}");
     ensure!(release.html_url == release_url, "Unexpected release page");
-    let asset = |name: &str| -> Result<&GitHubAsset> {
-        let mut matches = release
-            .assets
-            .iter()
-            .filter(|a| a.name.eq_ignore_ascii_case(name));
-        let file = matches
-            .next()
-            .with_context(|| format!("{tag} is missing {name}"))?;
-        ensure!(
-            matches.next().is_none() && file.name == name,
-            "Ambiguous release asset {name}"
-        );
-        ensure!(
-            file.browser_download_url == format!("{page}/download/{tag}/{name}"),
-            "Unexpected {name} URL for {tag}"
-        );
-        Ok(file)
+    let asset = |names: &[&str]| -> Result<&GitHubAsset> {
+        for name in names {
+            let mut matches = release
+                .assets
+                .iter()
+                .filter(|a| a.name.eq_ignore_ascii_case(name));
+            if let Some(file) = matches.next() {
+                ensure!(
+                    matches.next().is_none() && file.name == *name,
+                    "Ambiguous release asset {name}"
+                );
+                ensure!(
+                    file.browser_download_url == format!("{page}/download/{tag}/{name}"),
+                    "Unexpected {name} URL for {tag}"
+                );
+                return Ok(file);
+            }
+        }
+        anyhow::bail!("{tag} is missing a supported release archive")
     };
-    let zip = asset(ASSET_NAME)?;
-    let sums = asset(CHECKSUMS_NAME)?;
+    let signed = signed::PIN.is_some();
+    let zip = asset(if signed {
+        &[MANIFEST_NAME]
+    } else {
+        ASSET_NAMES
+    })?;
+    let sums = if signed {
+        None
+    } else {
+        Some(asset(&[CHECKSUMS_NAME])?)
+    };
     ensure!(
-        (1..=MAX_RELEASE_ZIP).contains(&zip.size) && (1..=65536).contains(&sums.size),
+        (1..=MAX_RELEASE_ZIP).contains(&zip.size)
+            && sums.is_none_or(|s| (1..=65536).contains(&s.size)),
         "Invalid release asset size"
     );
-    let latest_version = tag[1..].to_owned();
+    let latest_version = tag.trim_start_matches(['v', 'V']).to_owned();
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
         update_available: is_newer(CURRENT_VERSION, &latest_version),
@@ -110,36 +130,53 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
         notes: release.body.unwrap_or_default(),
         asset_url: Some(zip.browser_download_url.clone()),
         asset_size: Some(zip.size),
-        checksums_url: Some(sums.browser_download_url.clone()),
+        checksums_url: sums.map(|s| s.browser_download_url.clone()),
+        manifest: None,
         source: source.name().to_owned(),
     })
 }
 
 pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
+    release_for_channel(source, tag, ReleaseChannel::Stable)
+}
+
+pub(super) fn release_for_channel(
+    source: Source,
+    tag: Option<&str>,
+    channel: ReleaseChannel,
+) -> Result<UpdateInfo> {
+    if tag.is_none() && channel != ReleaseChannel::Stable {
+        let releases: Vec<GitHubRelease> = fetch(source, "?per_page=20")?;
+        return releases
+            .into_iter()
+            .filter(|r| !r.draft && signed::accepts(channel, &r.tag_name, r.prerelease))
+            .filter_map(|rel| info(source, rel, None, channel).ok())
+            .max_by_key(|info| parse_semver(&info.latest_version))
+            .context("No compatible published release");
+    }
     let suffix = match tag {
         Some(tag) => {
-            ensure!(stable(tag).is_some(), "Invalid release tag");
+            ensure!(
+                stable(tag).is_some() || tag == format!("v{CURRENT_VERSION}"),
+                "Invalid release tag"
+            );
             format!("/tags/{tag}")
         }
         None => "/latest".to_owned(),
     };
-    info(source, fetch(source, &suffix)?, tag)
+    info(source, fetch(source, &suffix)?, tag, channel)
 }
 
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
     rollback_version(tag)?;
-    release(Source::GitHub, Some(tag)).or_else(|github| {
-        release(Source::Mirror, Some(tag)).map_err(|mirror| {
-            anyhow!("Could not verify {tag}. GitHub: {github:#}. Mirror: {mirror:#}")
-        })
-    })
+    release(Source::GitHub, Some(tag))
 }
 
 fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
     let mut versions = std::collections::BTreeMap::new();
     for release in releases {
         if let Ok(version) = rollback_version(&release.tag_name)
-            && let Ok(info) = info(source, release, None)
+            && let Ok(info) = info(source, release, None, ReleaseChannel::Stable)
         {
             versions.entry(version).or_insert(info);
         }
@@ -150,18 +187,13 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
 fn list(source: Source) -> Result<Vec<UpdateInfo>> {
     let suffix = match source {
         Source::GitHub => "?per_page=100",
-        Source::Mirror => "?limit=100",
     };
     Ok(eligible(source, fetch(source, suffix)?))
 }
 
 #[allow(dead_code)]
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    list(Source::GitHub).or_else(|github| {
-        list(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not list releases. GitHub: {github:#}. Mirror: {mirror:#}")
-        })
-    })
+    list(Source::GitHub)
 }
 
 // The checksum authenticates the ZIP against the release metadata. Check the
@@ -235,13 +267,20 @@ mod tests {
             html_url: format!("{}/tag/{tag}", source.page()),
             draft: false,
             prerelease: false,
-            assets: [ASSET_NAME, CHECKSUMS_NAME]
-                .map(|name| GitHubAsset {
-                    name: name.into(),
-                    size: 42,
-                    browser_download_url: format!("{}/download/{tag}/{name}", source.page()),
-                })
-                .into(),
+            assets: [
+                if signed::PIN.is_some() {
+                    MANIFEST_NAME
+                } else {
+                    ASSET_NAME
+                },
+                CHECKSUMS_NAME,
+            ]
+            .map(|name| GitHubAsset {
+                name: name.into(),
+                size: 42,
+                browser_download_url: format!("{}/download/{tag}/{name}", source.page()),
+            })
+            .into(),
         }
     }
 
@@ -275,7 +314,7 @@ mod tests {
         .into();
         input[4].draft = true;
         input[5].prerelease = true;
-        input[6].assets.pop();
+        input[6].assets.clear();
         input[7].assets.remove(0);
         assert_eq!(
             eligible(source, input)
@@ -287,17 +326,33 @@ mod tests {
     }
 
     #[test]
-    fn mirror_must_match_requested_tag_and_all_urls() {
-        let mirror = Source::Mirror;
+    fn release_must_match_requested_tag_and_all_urls() {
+        let mirror = Source::GitHub;
         let tag = "v0.5.0";
-        assert!(info(mirror, fixture(mirror, tag), Some(tag)).is_ok());
-        assert!(info(mirror, fixture(mirror, tag), Some("v0.5.1")).is_err());
+        assert!(
+            info(
+                mirror,
+                fixture(mirror, tag),
+                Some(tag),
+                ReleaseChannel::Stable
+            )
+            .is_ok()
+        );
+        assert!(
+            info(
+                mirror,
+                fixture(mirror, tag),
+                Some("v0.5.1"),
+                ReleaseChannel::Stable
+            )
+            .is_err()
+        );
         let mut bad = fixture(mirror, tag);
-        bad.assets[1].browser_download_url = "https://evil.example.com/SHA256SUMS.txt".into();
-        assert!(info(mirror, bad, Some(tag)).is_err());
+        bad.assets[0].browser_download_url = "https://evil.example.com/SHA256SUMS.txt".into();
+        assert!(info(mirror, bad, Some(tag), ReleaseChannel::Stable).is_err());
         let mut dup = fixture(mirror, tag);
         dup.assets.push(fixture(mirror, tag).assets.remove(0));
-        assert!(info(mirror, dup, Some(tag)).is_err());
+        assert!(info(mirror, dup, Some(tag), ReleaseChannel::Stable).is_err());
     }
 
     #[test]
@@ -330,16 +385,17 @@ mod tests {
             }
             let mut release: GitHubRelease = serde_json::from_value(json).unwrap();
             release.assets = fixture(Source::GitHub, "v0.5.0").assets;
-            let result = info(Source::GitHub, release, None).unwrap();
+            let result = info(Source::GitHub, release, None, ReleaseChannel::Stable).unwrap();
             assert_eq!(result.release_name, "v0.5.0");
             assert_eq!(result.notes, "");
         }
     }
 
     #[test]
-    #[ignore = "Live read-only request to both release hosts"]
-    fn official_history_and_mirror_tags_are_usable() {
-        for source in [Source::GitHub, Source::Mirror] {
+    #[ignore = "Live read-only request to GitHub"]
+    fn official_history_tags_are_usable() {
+        {
+            let source = Source::GitHub;
             let history = list(source).unwrap();
             let first = history.first().expect("no eligible versions");
             let tag = format!("v{}", first.latest_version);

@@ -33,6 +33,20 @@ SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
+    float brightness;
+    float contrast;
+    float saturation;
+    float gamma;
+    float exposure;
+    float temperature;
+    float tint;
+    float vibrance;
+    float black_level;
+    float white_level;
+    float sharpen;
+    float inv_width;
+    float inv_height;
+    uint _pad;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -49,6 +63,43 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float3 pq_to_linear(float3 pq) {
+    float3 p = pow(saturate(pq), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125);
+}
+float3 srgb_to_linear(float3 c) {
+    return pow(max(c, 0.0), 2.2);
+}
+float3 linear_to_srgb(float3 c) {
+    return pow(saturate(c), 1.0 / 2.2);
+}
+float3 apply_color_adjust(float3 lin) {
+    lin *= exp2(exposure);
+    // Warm/cool temperature & green/magenta tint in linear RGB
+    float3 wb = float3(
+        1.0 + temperature * 0.14 - tint * 0.06,
+        1.0 + tint * 0.09,
+        1.0 - temperature * 0.14 - tint * 0.06
+    );
+    lin *= max(wb, 0.05);
+    // Black/white level remapping
+    float span = max(white_level - black_level, 0.05);
+    lin = max((lin - black_level) / span, 0.0);
+    // Contrast around perceptual 0.18 midpoint
+    lin = max((lin - 0.18) * contrast + 0.18, 0.0);
+    // Saturation + adaptive vibrance
+    float luma = dot(lin, float3(0.2126, 0.7152, 0.0722));
+    float maxc = max(lin.r, max(lin.g, lin.b));
+    float minc = min(lin.r, min(lin.g, lin.b));
+    float sat_amt = saturate((maxc - minc) / max(maxc, 1e-4));
+    float vib_scale = 1.0 + vibrance * (1.0 - sat_amt);
+    lin = lerp(float3(luma, luma, luma), lin, max(saturation * vib_scale, 0.0));
+    // Lift brightness & display gamma
+    lin = max(lin + brightness * 0.25, 0.0);
+    return pow(lin, 1.0 / max(gamma, 0.1));
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
@@ -63,10 +114,111 @@ float4 texel(Corner c) : SV_Target {
         );
         col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
         col.a = alpha;
+        return col;
+    }
+    // flags & 4: Optional user post-presentation color & sharpening pass (bypassed at neutral defaults)
+    if ((flags & 4u) != 0u) {
+        if (sharpen > 0.001) {
+            float3 n = plane.Sample(stretch, c.uv + float2(0.0, -inv_height)).rgb;
+            float3 s = plane.Sample(stretch, c.uv + float2(0.0,  inv_height)).rgb;
+            float3 e = plane.Sample(stretch, c.uv + float2( inv_width, 0.0)).rgb;
+            float3 w = plane.Sample(stretch, c.uv + float2(-inv_width, 0.0)).rgb;
+            float3 blur = (n + s + e + w) * 0.25;
+            col.rgb = max(col.rgb + (col.rgb - blur) * (sharpen * 1.15), 0.0);
+        }
+        if ((flags & 1u) != 0u) {
+            float3 lin = pq_to_linear(col.rgb) * 10000.0 / max(paper_white_nits, 80.0);
+            lin = apply_color_adjust(lin);
+            col.rgb = linear_to_pq(lin * paper_white_nits);
+        } else {
+            col.rgb = linear_to_srgb(apply_color_adjust(srgb_to_linear(col.rgb)));
+        }
     }
     return col;
 }
 "#;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ColorAdjust {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub gamma: f32,
+    pub exposure: f32,
+    pub temperature: f32,
+    pub tint: f32,
+    pub vibrance: f32,
+    pub black_level: f32,
+    pub white_level: f32,
+    pub sharpen: f32,
+}
+
+impl Default for ColorAdjust {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            gamma: 1.0,
+            exposure: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            vibrance: 0.0,
+            black_level: 0.0,
+            white_level: 1.0,
+            sharpen: 0.0,
+        }
+    }
+}
+
+impl ColorAdjust {
+    pub(crate) fn is_neutral(self) -> bool {
+        let d = Self::default();
+        (self.brightness - d.brightness).abs() < 1e-4
+            && (self.contrast - d.contrast).abs() < 1e-4
+            && (self.saturation - d.saturation).abs() < 1e-4
+            && (self.gamma - d.gamma).abs() < 1e-4
+            && (self.exposure - d.exposure).abs() < 1e-4
+            && (self.temperature - d.temperature).abs() < 1e-4
+            && (self.tint - d.tint).abs() < 1e-4
+            && (self.vibrance - d.vibrance).abs() < 1e-4
+            && (self.black_level - d.black_level).abs() < 1e-4
+            && (self.white_level - d.white_level).abs() < 1e-4
+            && (self.sharpen - d.sharpen).abs() < 1e-4
+    }
+
+    fn from_env() -> Self {
+        let read = |key: &str, default: f32, min: f32, max: f32| -> f32 {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .map_or(default, |v| v.clamp(min, max))
+        };
+        Self {
+            brightness: read("LARP_COLOR_BRIGHTNESS", 0.0, -0.5, 0.5),
+            contrast: read("LARP_COLOR_CONTRAST", 1.0, 0.5, 1.5),
+            saturation: read("LARP_COLOR_SATURATION", 1.0, 0.0, 2.0),
+            gamma: read("LARP_COLOR_GAMMA", 1.0, 0.5, 2.0),
+            exposure: read("LARP_COLOR_EXPOSURE", 0.0, -2.0, 2.0),
+            temperature: read("LARP_COLOR_TEMP", 0.0, -1.0, 1.0),
+            tint: read("LARP_COLOR_TINT", 0.0, -1.0, 1.0),
+            vibrance: read("LARP_COLOR_VIBRANCE", 0.0, -1.0, 1.0),
+            black_level: read("LARP_COLOR_BLACK_LEVEL", 0.0, -0.1, 0.1),
+            white_level: read("LARP_COLOR_WHITE_LEVEL", 1.0, 0.8, 1.2),
+            sharpen: read("LARP_COLOR_SHARPEN", 0.0, 0.0, 1.0),
+        }
+    }
+}
+
+pub(crate) fn color_adjust() -> ColorAdjust {
+    static ADJ: OnceLock<ColorAdjust> = OnceLock::new();
+    *ADJ.get_or_init(ColorAdjust::from_env)
+}
+
+pub(crate) fn color_adjust_active() -> bool {
+    !color_adjust().is_neutral()
+}
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
@@ -126,7 +278,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 2,
+                        Num32BitValues: 16,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -281,8 +433,29 @@ pub(crate) fn record(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-        let constants = [crate::hdr::paper_white().to_bits(), flags];
+        let adj = color_adjust();
+        let apply_color = !blend && !adj.is_neutral();
+        let flags: u32 = (u32::from(hdr)) | (u32::from(hdr && blend) << 1) | (u32::from(apply_color) << 2);
+        let inv_w = if size[0] > 0 { 1.0 / size[0] as f32 } else { 0.0 };
+        let inv_h = if size[1] > 0 { 1.0 / size[1] as f32 } else { 0.0 };
+        let constants: [u32; 16] = [
+            crate::hdr::paper_white().to_bits(),
+            flags,
+            adj.brightness.to_bits(),
+            adj.contrast.to_bits(),
+            adj.saturation.to_bits(),
+            adj.gamma.to_bits(),
+            adj.exposure.to_bits(),
+            adj.temperature.to_bits(),
+            adj.tint.to_bits(),
+            adj.vibrance.to_bits(),
+            adj.black_level.to_bits(),
+            adj.white_level.to_bits(),
+            adj.sharpen.to_bits(),
+            inv_w.to_bits(),
+            inv_h.to_bits(),
+            0,
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -298,4 +471,18 @@ pub(crate) fn record(
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ColorAdjust;
+
+    #[test]
+    fn neutral_color_adjust_bypasses_shader_math() {
+        let def = ColorAdjust::default();
+        assert!(def.is_neutral());
+        let mut custom = def;
+        custom.exposure = 0.25;
+        assert!(!custom.is_neutral());
+    }
 }

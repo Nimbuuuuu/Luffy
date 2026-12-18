@@ -245,7 +245,7 @@ fn vk_to_name(vk: u8) -> &'static str {
 }
 
 /// Sanitized single-frame telemetry snapshot for live monitoring and 30s rolling capture.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TelemetrySample {
     pub ts_ms: u64,
     pub frame: u64,
@@ -280,6 +280,7 @@ pub struct TelemetrySample {
     pub pressure_level: u32,
     pub texture_drop: u32,
     pub internal_res: [u32; 2],
+    pub internal_res_known: bool,
     pub output_res: [u32; 2],
     pub upscaler: &'static str,
     pub rt_active: bool,
@@ -297,7 +298,7 @@ pub struct InputEventRecord {
     pub detail: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct GpuPassSnapshot {
     pub name: String,
     pub queue: String,
@@ -307,7 +308,7 @@ pub struct GpuPassSnapshot {
     pub is_rt: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct GpuPassSummary {
     pub ts_ms: u64,
     pub frames: f64,
@@ -836,7 +837,13 @@ pub(crate) fn update_gpu_passes(
     }
 }
 
-/// Builds a live telemetry sample from runtime stats (called on present only when `enabled()`).
+pub(crate) fn vision_sample(frame: u64) -> (Option<TelemetrySample>, Option<GpuPassSummary>) {
+    let Ok(g) = store().try_lock() else { return (None, None) };
+    let sample = g.telemetry.back().filter(|s| s.frame == frame).cloned();
+    (sample, g.passes.clone())
+}
+
+/// Builds a live telemetry sample from runtime stats.
 pub(crate) fn record_frame(
     dt_ms: f64,
     cpu_submit_ms: f64,
@@ -853,7 +860,8 @@ pub(crate) fn record_frame(
     state: &'static str,
     swapchain_size: [u32; 2],
 ) {
-    if !enabled() {
+    let inspector = enabled();
+    if !inspector && !capture::vision::active() {
         return;
     }
     let ts_ms = now_ms() as u64;
@@ -890,10 +898,10 @@ pub(crate) fn record_frame(
     let pressure_level = crate::cardmem::pressure_level();
     let texture_drop = crate::cardmem::texture_drop();
 
-    let (internal_res, output_res, upscaler) = match crate::dlss::dispatch_sizes() {
-        Some([rw, rh, ow, oh]) => ([rw, rh], [ow, oh], upscaler_name(crate::dlss::upscaler())),
-        None => (swapchain_size, swapchain_size, upscaler_name(crate::dlss::upscaler())),
-    };
+    let output_res = swapchain_size;
+    let upscaler = upscaler_name(crate::dlss::upscaler());
+    let measured = measured_render_size(output_res, crate::dlss::dispatch_sizes());
+    let internal_res = measured.unwrap_or_default();
     let rt_active = crate::rt::is_active();
 
     let recent_cap_anomalies = if capture::anomaly_probe_active() {
@@ -938,6 +946,7 @@ pub(crate) fn record_frame(
         pressure_level,
         texture_drop,
         internal_res,
+        internal_res_known: measured.is_some(),
         output_res,
         upscaler,
         rt_active,
@@ -945,6 +954,10 @@ pub(crate) fn record_frame(
         scene_marker,
     };
 
+    if !inspector {
+        push_bounded_telemetry(&mut g.telemetry, ts_ms, sample);
+        return;
+    }
     let mut auto_capture_reason: Option<String> = None;
     evaluate_anomalies(&mut g, &sample, &recent_cap_anomalies, &mut auto_capture_reason);
 
@@ -1090,7 +1103,12 @@ fn emit_anomaly(
     });
 }
 
-fn upscaler_name(id: u32) -> &'static str {
+pub(crate) fn measured_render_size(output: [u32; 2], dispatch: Option<[u32; 4]>) -> Option<[u32; 2]> {
+    let [rw, rh, ow, oh] = dispatch?;
+    (output == [ow, oh]).then_some([rw, rh])
+}
+
+pub(crate) fn upscaler_name(id: u32) -> &'static str {
     match id {
         1 => "DLSS",
         2 => "FSR",
@@ -1242,7 +1260,7 @@ fn format_sample_json(s: &TelemetrySample) -> String {
          \"vram_used_mb\":{:.1},\"vram_budget_mb\":{:.1},\"vram_target_mb\":{:.1},\
          \"copies_pool_mb\":{:.1},\"streamed_pool_mb\":{:.1},\"textures_pool_mb\":{:.1},\"rt_pool_mb\":{:.1},\
          \"ram_working_set_mb\":{:.1},\"ram_private_commit_mb\":{:.1},\"pressure_level\":{},\"texture_drop\":{},\
-         \"internal_res\":[{},{}],\"output_res\":[{},{}],\"upscaler\":\"{}\",\"rt_active\":{},\
+         \"internal_res\":[{},{}],\"internal_res_known\":{},\"output_res\":[{},{}],\"upscaler\":\"{}\",\"rt_active\":{},\
          \"state\":\"{}\",\"scene_marker\":\"{}\"}}",
         s.ts_ms, s.frame, s.rendered_fps, s.displayed_fps, s.dt_ms,
         s.fg_multiplier, json_escape(s.fg_backend), s.cpu_submit_ms, s.gpu_wait_ms,
@@ -1252,7 +1270,7 @@ fn format_sample_json(s: &TelemetrySample) -> String {
         s.vram_used_mb, s.vram_budget_mb, s.vram_target_mb,
         s.copies_pool_mb, s.streamed_pool_mb, s.textures_pool_mb, s.rt_pool_mb,
         s.ram_working_set_mb, s.ram_private_commit_mb, s.pressure_level, s.texture_drop,
-        s.internal_res[0], s.internal_res[1], s.output_res[0], s.output_res[1],
+        s.internal_res[0], s.internal_res[1], s.internal_res_known, s.output_res[0], s.output_res[1],
         json_escape(s.upscaler), s.rt_active,
         json_escape(s.state), json_escape(&s.scene_marker),
     )
@@ -1531,6 +1549,14 @@ fn execute_ipc_command(txt: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn internal_size_requires_a_matching_dispatch() {
+        let observed = Some([1280, 720, 1920, 1080]);
+        assert_eq!(measured_render_size([1920, 1080], observed), Some([1280, 720]));
+        assert_eq!(measured_render_size([1600, 900], observed), None);
+        assert_eq!(measured_render_size([1920, 1080], None), None);
+    }
+
     fn sample_at(ts_ms: u64, dt_ms: f64, pso_wait_ms: f64, pressure_level: u32) -> TelemetrySample {
         TelemetrySample {
             ts_ms,
@@ -1566,6 +1592,7 @@ mod tests {
             pressure_level,
             texture_drop: 0,
             internal_res: [1920, 1200],
+            internal_res_known: true,
             output_res: [2560, 1600],
             upscaler: "Original/OWN",
             rt_active: true,

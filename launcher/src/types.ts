@@ -14,7 +14,7 @@ export type Language =
   | 'pl'
   | 'tr'
   | 'ko'
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Validator' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Validator' | 'Vision' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -101,6 +101,18 @@ export interface LaunchOptions {
   hitchThresholdMs: number | null
   inspectorHud: boolean
   inspectorAnomalies: boolean
+  colorBrightness: number
+  colorContrast: number
+  colorSaturation: number
+  colorGamma: number
+  colorExposure: number
+  colorTemperature: number
+  colorTint: number
+  colorVibrance: number
+  colorBlackLevel: number
+  colorWhiteLevel: number
+  colorSharpen: number
+  pipelineEvictMs: number | null
 }
 
 export interface Theme {
@@ -123,11 +135,37 @@ export interface Theme {
   sidebarGlow: boolean
 }
 
+export interface SavedProfile {
+  id: string
+  name: string
+  description: string
+  launch: LaunchOptions
+  settings: Values
+}
+
+export interface UpdatePreferences {
+  channel: 'stable' | 'rc' | 'dev'
+  autoCheck: boolean
+  intervalHours?: number
+  customManifestUrl: string
+}
+
+export interface InstallHealthReport {
+  installDir: string
+  checkedFiles: number
+  missingFiles: string[]
+  mismatchedFiles: string[]
+  healthy: boolean
+  manifestVersion: string | null
+}
+
 export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
   language: Language
+  savedProfiles?: SavedProfile[]
+  update?: UpdatePreferences
 }
 
 export interface Definition {

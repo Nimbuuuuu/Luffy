@@ -122,4 +122,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_WAVE32_LANE_NUMBER",
     "LARP_SHADOW_TILED_FORM",
     "LARP_RAY_ID_READS",
+    "LARP_WIDE_TILES",
 ];

@@ -471,7 +471,7 @@ function renderOverview(cfg: Config): string {
         <div class="val-kpi">
           <span class="val-kpi-label">Graphics &amp; Ray Tracing</span>
           <span class="val-kpi-val">${g?.passed ?? 0} Pass / ${g?.failed ?? 0} Fail</span>
-          <span class="val-kpi-sub">DXR: ${rt?.rtActive ? 'Active' : 'Off'} / ${rt?.rtOutputValidated ? 'Validated' : 'Unverified'} · Live RT: ${badge(rt?.liveRuntimeRtStatus || 'unverified')}</span>
+          <span class="val-kpi-sub">DXR test: ${rt?.rtActive ? 'Active' : 'Off'} / ${rt?.rtOutputValidated ? 'Validated' : 'Unverified'} · Live RT: ${badge(rt?.liveRuntimeRtStatus || 'unverified')}</span>
         </div>
         <div class="val-kpi">
           <span class="val-kpi-label">DXGI VRAM &amp; Target</span>
@@ -562,8 +562,8 @@ function renderRayTracing(): string {
       <div class="val-kpi-grid">
         <div class="val-kpi"><span class="val-kpi-label">RT Requested</span><span class="val-kpi-val">${rt.rtRequested ? badge('pass') : badge('fail')}</span></div>
         <div class="val-kpi"><span class="val-kpi-label">RT Supported</span><span class="val-kpi-val">${rt.rtSupported ? badge('pass') : badge('fail')}</span></div>
-        <div class="val-kpi"><span class="val-kpi-label">RT Active</span><span class="val-kpi-val">${rt.rtActive ? badge('pass') : badge('fail')}</span></div>
-        <div class="val-kpi"><span class="val-kpi-label">RT Output Validated</span><span class="val-kpi-val">${rt.rtOutputValidated ? badge('pass') : badge('fail')}</span></div>
+        <div class="val-kpi"><span class="val-kpi-label">Synthetic DXR execution</span><span class="val-kpi-val">${rt.rtActive ? badge('pass') : badge('fail')}</span></div>
+        <div class="val-kpi"><span class="val-kpi-label">Synthetic DXR output</span><span class="val-kpi-val">${rt.rtOutputValidated ? badge('pass') : badge('fail')}</span></div>
         <div class="val-kpi"><span class="val-kpi-label">Live Title RT Passes</span><span class="val-kpi-val">${badge(rt.liveRuntimeRtStatus)}</span><span class="val-kpi-sub">${esc(rt.liveRuntimeDetail)}</span></div>
       </div>
 

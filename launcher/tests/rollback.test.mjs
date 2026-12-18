@@ -22,6 +22,7 @@ function fixture() {
   const requests = [], notices = []
   const regions = Array.from({ length: 5 }, () => ({ inert: false }))
   const state = {
+    updateInfo: undefined, updateDismissed: false,
     modsBusy: false, setupBusy: null, updateRevision: 0, capturingBind: null, regions,
     pathFields: [], cacheEdit: undefined, el: () => null,
     starting: false, process: undefined, runtimeBusy: false, updateInstalling: false, updateChecking: false,
@@ -220,4 +221,17 @@ test('rollback drains nested writes and ignores late path validation and stale p
   await choosing
   assert.equal(s.requests.length, 2)
   assert.equal(s.config.paths.larpExe, core)
+})
+
+test('an old check cannot replace a new channel choice', async () => {
+  const s = fixture()
+  s.config.update = { channel: 'rc', customManifestUrl: 'https://example.invalid/manifest' }
+  const pending = s.checkForUpdates(false)
+  const request = s.requests[0]
+  assert.equal(request.args.channel, 'rc')
+  assert.equal(request.args.customManifestUrl, s.config.update.customManifestUrl)
+  s.config.update.channel = 'stable'
+  request.resolve({ updateAvailable: true, latestVersion: '1.0.0-rc.1' })
+  await pending
+  assert.equal(s.updateInfo, undefined)
 })
