@@ -334,17 +334,17 @@ fn show_config() -> Result<()> {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| ini_val(ini_k, default))
     };
-    let console = std::env::var("LARP_CONSOLE").unwrap_or_else(|_| "SeriesS (Xbox Accuracy)".to_owned());
-    let upscaler = env_or_ini("LARP_UPSCALER", "upscaler", "off");
+    let console = std::env::var("LARP_CONSOLE").unwrap_or_else(|_| "series-x (run default)".to_owned());
+    let upscaler = env_or_ini("LARP_UPSCALER", "upscaler", "default");
     let frame_gen = env_or_ini("LARP_FRAME_GENERATION", "frame_generation", "off");
-    let ray_tracing = env_or_ini("LARP_RAY_TRACING", "ray_tracing", "on");
+    let ray_tracing = std::env::var("LARP_RT").unwrap_or_else(|_| "hardware".to_owned());
     let tex_detail = env_or_ini("LARP_TEXTURE_DETAIL", "texture_detail", "full");
-    let fps_cap = env_or_ini("LARP_FRAME_RATE", "frame_rate", "30");
-    let out_res = env_or_ini("LARP_OUTPUT_RES", "resolution", "1920x1080");
+    let fps_cap = env_or_ini("LARP_FRAME_RATE", "frame_rate", "default");
+    let out_res = std::env::var("LARP_RESOLUTION").unwrap_or_else(|_| "selected at startup".to_owned());
     let internal_res = if upscaler.eq_ignore_ascii_case("off") || upscaler == "0" {
-        "Title native / console TAAU".to_owned()
+        format!("Title scale requested ({})", env_or_ini("LARP_TITLE_RENDER_SCALE", "scaling_mode", "default"))
     } else {
-        format!("Scaled ({})", env_or_ini("LARP_UPSCALER_SCALE", "upscaler_mode", "quality"))
+        format!("Upscaler scale requested ({})", env_or_ini("LARP_UPSCALER_SCALE", "upscaler_mode", "default"))
     };
     let d3d12_ok = PathBuf::from(r"C:\Windows\System32\d3d12.dll").exists();
     let dxc_ok = std::env::var_os("DXC").is_some()

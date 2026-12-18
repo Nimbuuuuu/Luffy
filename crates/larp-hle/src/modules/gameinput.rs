@@ -381,6 +381,14 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 /// `LARP_INSPECTOR_HOTKEYS`). Evaluates before `record_keys`/`perf_key`/`menu_input`
 /// so handled Inspector chords never collide with `passrec`, the perf overlay, or the menu.
 fn inspector_keys(pad: PadState, mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    if let Some(vk) = larp_gpu::capture::vision::hotkey() {
+        let down = keys.iter().any(|k| k.virtual_key == vk)
+            && !keys.iter().any(|k| is_modifier_vk(k.virtual_key));
+        larp_gpu::capture::vision::mark(down);
+        if down {
+            keys.retain(|k| k.virtual_key != vk);
+        }
+    }
     if !larp_gpu::inspector::enabled() {
         return keys;
     }

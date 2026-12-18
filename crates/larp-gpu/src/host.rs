@@ -11164,6 +11164,7 @@ impl Host {
         // Where groups of `lists` end ([`Host::send_groups`]).
         let mut ends = SUBMIT_ENDS.take();
         ends.clear();
+        let mut sent_rt_write = false;
         let fill_waits = PLANNED.with(|p| {
             let planned = p.borrow();
             if !planned.values().any(|plan| matches!(plan, Planned::Wait(..))) {
@@ -11247,6 +11248,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                sent_rt_write |= list.rt_write.load(Ordering::Relaxed);
                 lists.push(Some((*list.list).clone()));
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
@@ -11488,6 +11490,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if sent_rt_write {
+                crate::rt::submitted(queue, &self.fences[queue], fence);
+            }
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
             }
@@ -11656,6 +11661,9 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        if sent_rt_write {
+            crate::rt::submitted(queue, &self.fences[queue], submitted[queue]);
         }
         cut_executed.fire();
         crate::cardzones::layers_unread();
@@ -15137,7 +15145,7 @@ impl Meter {
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
         let val_on = crate::validator::enabled();
-        let insp_on = crate::inspector::enabled();
+        let insp_on = crate::inspector::enabled() || crate::capture::vision::active();
         let [copies, back] = if thresh != 0 || val_on || insp_on {
             [
                 self.prep_copies.sample(PREPARING.each_ref().map(|v| v.load(Ordering::Relaxed))),
@@ -15754,11 +15762,12 @@ impl Host {
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let insp_snap = crate::inspector::screenshot_pending();
+        let vision = crate::capture::vision::request(frame);
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || insp_snap;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now || vision.is_some());
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -15878,6 +15887,15 @@ impl Host {
                     }
                 })
                 .flatten();
+            let vision = vision.and_then(|request| {
+                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                }
+                let (buffer, footprint) = crate::capture::read_back(&self.device, list, &back)?;
+                // Keep the resource alive even if a saturated worker drops the request.
+                copy.hold(Box::new(buffer.clone()));
+                Some((request, buffer, footprint))
+            });
             // The layer's panel over the frame, if one shows (expects and leaves `back` in COPY_DEST).
             // When the overlay is hidden, skip the redundant `state -> COPY_DEST` barrier and
             // transition directly `state -> PRESENT` below.
@@ -15955,6 +15973,9 @@ impl Host {
                 }
             }
             p.meter.frame(p.hwnd);
+            if let Some((request, buffer, footprint)) = vision {
+                request.submit(buffer, footprint, flown);
+            }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -17287,6 +17308,11 @@ unsafe impl Send for Windowed {}
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 /// Packed swapchain dimensions `(width << 32) | height` for borderless aspect fitting.
 static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn swapchain_size() -> [u32; 2] {
+    let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+    [(packed >> 32) as u32, packed as u32]
+}
 /// Full-monitor black backdrop window behind a letterboxed borderless game window.
 static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 

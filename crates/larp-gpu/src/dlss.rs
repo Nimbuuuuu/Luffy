@@ -959,6 +959,7 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
+    last_external_success: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -1111,6 +1112,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
+        last_external_success: AtomicU64::new(0),
         fsr,
         xess,
     };
@@ -1141,6 +1143,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     // SAFETY: made by `create_context`; the title destroys it once.
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    SIZES.store(0, Relaxed);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1516,9 +1519,13 @@ impl<T> FeatureSlot<T> {
     }
 }
 
+fn reset_history(last_success: u64, dispatch: u64, requested: bool) -> bool {
+    requested || last_success == 0 || last_success.checked_add(1) != Some(dispatch)
+}
+
 impl Feature {
     fn needs_reset(&self, dispatch: u64, reset: bool) -> bool {
-        reset || self.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch)
+        reset_history(self.last_evaluated.load(Relaxed), dispatch, reset)
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
@@ -1651,7 +1658,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let reactive = resource(0xD8);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if ctx.fsr.is_none() && ctx.xess.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -1667,10 +1674,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
     }
-    SIZES.store(pack_sizes([render[0], render[1], upscale[0], upscale[1]]), Relaxed);
-    if upscale[0] > 0 && render[0] > 0 {
-        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
-    }
+    let finish = |code| {
+        let sizes = if code == FFX_OK { pack_sizes([render[0], render[1], upscale[0], upscale[1]]) } else { 0 };
+        SIZES.store(sizes, Relaxed);
+        if sizes != 0 {
+            crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
+        }
+        code
+    };
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
@@ -1710,10 +1721,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        let reset = reset_history(ctx.last_external_success.load(Relaxed), dispatch, reset);
+        let code = crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, reset);
+        if code == FFX_OK {
+            ctx.last_external_success.store(dispatch, Relaxed);
+        }
+        return finish(code);
     }
     if let Some(xess) = &ctx.xess {
+        let reset = reset_history(ctx.last_external_success.load(Relaxed), dispatch, reset);
         let mut code = FFX_ERROR;
         let mut ran = false;
         crate::list::with_state(title_list, |list, state| {
@@ -1734,6 +1752,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if crate::xess::dispatch(xess, list, state, &asked).is_err() {
                 return;
             }
+            ctx.last_external_success.store(dispatch, Relaxed);
             code = FFX_OK;
             crate::dlssfg::dispatched(
                 list,
@@ -1763,13 +1782,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 );
             }
         }
-        return code;
+        return finish(code);
     }
-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let Some(ngx) = NGX.get() else { return finish(FFX_ERROR) };
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
-    let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
+    let mut effective_reset = reset;
     if reset {
         crate::rr::reset_guides(Some(crate::queue::presented() + 1));
     }
@@ -1867,6 +1886,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::rr::eval_succeeded();
                     EVALUATED.fetch_add(1, Relaxed);
                     RESETS.fetch_add(u64::from(rr_reset), Relaxed);
+                    effective_reset = rr_reset;
                     code = FFX_OK;
                 } else {
                     crate::rr::eval_failed(result);
@@ -1909,6 +1929,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rr::took(false);
                 EVALUATED.fetch_add(1, Relaxed);
                 RESETS.fetch_add(u64::from(sr_reset), Relaxed);
+                effective_reset = sr_reset;
                 code = FFX_OK;
             } else {
                 once_failed("evaluating", result);
@@ -1939,7 +1960,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale,
                     vectors_scale: scale,
                     jitter,
-                    reset,
+                    reset: effective_reset,
                     planes,
                     fov,
                     depth_inverted,
@@ -1960,7 +1981,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         }
     }
-    code
+    finish(code)
 }
 
 // SAFETY: two integers that name NGX objects; they are used under `LOCK`.
@@ -2013,6 +2034,16 @@ mod tests {
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn history_requires_a_successful_immediately_preceding_dispatch() {
+        assert!(super::reset_history(0, 1, false));
+        assert!(!super::reset_history(1, 2, false));
+        assert!(super::reset_history(2, 3, true));
+        assert!(super::reset_history(2, 4, false));
+        assert!(!super::reset_history(4, 5, false));
+        assert!(super::reset_history(5, 4, false));
+    }
 
     #[test]
     fn aligned_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {
