@@ -112,6 +112,14 @@ import {
   renderValidator,
 } from './validator'
 import { renderVision, runVision } from './vision'
+import {
+  closeTutorial,
+  openTutorial,
+  renderTutorialModal,
+  setTutorialStep,
+  shouldAutoOpenTutorial,
+  stepTutorial,
+} from './tutorial'
 import './theme.css'
 import './style.css'
 import './shell.css'
@@ -4451,6 +4459,35 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'close-palette':
       setPaletteOpen(false)
       break
+    case 'open-tutorial':
+      openTutorial(0)
+      renderTutorialOverlay()
+      break
+    case 'tutorial-close':
+      closeTutorial(true)
+      renderTutorialOverlay()
+      break
+    case 'tutorial-prev':
+      stepTutorial(-1)
+      renderTutorialOverlay()
+      break
+    case 'tutorial-next':
+      stepTutorial(1)
+      renderTutorialOverlay()
+      break
+    case 'tutorial-goto': {
+      const idx = Number(triggerBtn?.dataset.tutorialStep ?? '0')
+      if (Number.isFinite(idx)) setTutorialStep(idx)
+      renderTutorialOverlay()
+      break
+    }
+    case 'tutorial-jump': {
+      const dest = triggerBtn?.dataset.tutorialTab as Tab | undefined
+      closeTutorial(true)
+      renderTutorialOverlay()
+      if (dest && TABS.some(entry => entry.id === dest)) selectTab(dest)
+      break
+    }
     case 'win-min':
       await getCurrentWindow().minimize()
       break
@@ -5610,6 +5647,7 @@ function mountShell(): void {
               <header class="page-head">
                 <h1 class="page-title" id="topbar-title">${tx('Play')}</h1>
                 <p class="page-meta" id="topbar-meta"></p>
+                <button type="button" class="btn sm ghost" id="open-tutorial-btn" data-action="open-tutorial">${icons.info}<span>Tutorial</span></button>
                 <button type="button" class="btn sm" id="play-folder" data-pick="gameDir">${icons.folder}<span>${tx('Game folder')}</span></button>
               </header>
               <div class="update-banner" id="update-banner" role="region" aria-label="${tx('Luffy update')}" hidden></div>
@@ -5649,7 +5687,13 @@ function mountShell(): void {
         <button type="button" class="btn sm" id="palette-reset-btn" data-action="palette-reset">${tx('Reset')}</button>
         <button type="button" class="btn sm primary" data-action="palette-copy">${icons.copy}<span>${tx('Copy CSS Tokens')}</span></button>
       </div>
-    </aside>`
+    </aside>
+    <div id="tutorial-root"></div>`
+}
+
+function renderTutorialOverlay(): void {
+  const root = el('tutorial-root')
+  if (root) root.innerHTML = renderTutorialModal()
 }
 
 async function changeLanguage(value: string): Promise<void> {
@@ -5681,6 +5725,10 @@ async function main(): Promise<void> {
   }
   await setLanguage(config.language, boot.systemLanguage).catch(() => setLanguage('en', null))
   mountShell()
+  if (shouldAutoOpenTutorial()) {
+    openTutorial(0)
+    renderTutorialOverlay()
+  }
   void hydrateCustomImages()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
