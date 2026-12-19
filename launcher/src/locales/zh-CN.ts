@@ -1488,5 +1488,9 @@ export default {
   "Profile applied": "已应用配置",
   "Profile duplicated": "配置文件已复制",
   "Profile removed": "配置文件已移除",
-  "Update provider saved": "更新源已保存"
+  "Update provider saved": "更新源已保存",
+  "Rendering Backend": "渲染后端",
+  "Selects DirectX 12 (recommended) or the experimental Vulkan backend with isolated shader caches.": "选择 DirectX 12（推荐）或带有独立着色器缓存的实验性 Vulkan 后端。",
+  "DirectX 12 (Recommended)": "DirectX 12（推荐）",
+  "Vulkan (Experimental)": "Vulkan（实验性）",
 } satisfies Record<string, string>

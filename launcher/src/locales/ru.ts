@@ -1547,5 +1547,9 @@ export default {
   "Profile applied": "Профиль применён",
   "Profile duplicated": "Профиль продублирован",
   "Profile removed": "Профиль удалён",
-  "Update provider saved": "Источник обновлений сохранён"
+  "Update provider saved": "Источник обновлений сохранён",
+  "Rendering Backend": "Графический бэкенд",
+  "Selects DirectX 12 (recommended) or the experimental Vulkan backend with isolated shader caches.": "Выбирает DirectX 12 (рекомендуется) или экспериментальный бэкенд Vulkan с изолированным кэшем шейдеров.",
+  "DirectX 12 (Recommended)": "DirectX 12 (Рекомендуется)",
+  "Vulkan (Experimental)": "Vulkan (Экспериментальный)",
 } satisfies Record<string, string>

@@ -174,6 +174,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect and compare DirectX 12 (production) and Vulkan (experimental) backend capabilities.
+    Backends {
+        #[arg(long)]
+        json: bool,
+    },
     /// Run performance & frame pacing analysis (PresentMon CSV, logs, tools check).
     Perf {
         #[arg(long)]
@@ -463,6 +468,76 @@ fn main() -> Result<()> {
                 for d in &diff.deltas {
                     println!("  [{}] {:30} {} -> {} ({})", d.verdict, d.metric, d.baseline, d.candidate, d.delta);
                 }
+            }
+            Ok(())
+        }
+        Some(Cmd::Backends { json }) => {
+            luffy_gpu_check::set_quiet(json);
+            let dx12 = GpuCtx::new(false)?;
+            let vk = larp_vk::probe_vulkan_nvidia();
+            let vram_mb = dx12.dedicated_vram_bytes >> 20;
+            if json {
+                let obj = crate::json::Json::obj(vec![
+                    (
+                        "dx12",
+                        crate::json::Json::obj(vec![
+                            ("adapter", crate::json::Json::Str(dx12.adapter_name.clone())),
+                            ("driver", crate::json::Json::Str(dx12.driver_version.clone())),
+                            ("vram_mb", crate::json::Json::Num(vram_mb as f64)),
+                            ("dxr_tier", crate::json::Json::Num(dx12.raytracing_tier as f64)),
+                            ("sm_6_6", crate::json::Json::Bool(dx12.sm_6_6)),
+                            ("production_ready", crate::json::Json::Bool(true)),
+                        ]),
+                    ),
+                    (
+                        "vulkan_experimental",
+                        crate::json::Json::obj(vec![
+                            ("loader_present", crate::json::Json::Bool(vk.loader_present)),
+                            ("device_found", crate::json::Json::Bool(vk.device_found)),
+                            ("device_name", crate::json::Json::Str(vk.device_name.clone())),
+                            ("architecture", crate::json::Json::Str(vk.architecture.clone())),
+                            ("api_version", crate::json::Json::Str(vk.api_version.clone())),
+                            ("vram_mb", crate::json::Json::Num(vk.dedicated_vram_mb as f64)),
+                            ("shader_object", crate::json::Json::Bool(vk.ext_shader_object)),
+                            ("ray_query", crate::json::Json::Bool(vk.ext_ray_query)),
+                            ("rt_pipeline", crate::json::Json::Bool(vk.ext_ray_tracing_pipeline)),
+                            ("stage_device_init", crate::json::Json::Bool(vk.stages.device_init)),
+                            ("stage_memory", crate::json::Json::Bool(vk.stages.memory_allocation)),
+                            ("stage_gfx10_spirv", crate::json::Json::Bool(vk.stages.gfx10_to_spirv)),
+                        ]),
+                    ),
+                ]);
+                println!("{}", obj.to_pretty());
+            } else {
+                println!(
+                    "DirectX 12 (Production)   : {} (driver={}, vram={} MiB, dxr_tier={}, sm_6_6={})",
+                    dx12.adapter_name,
+                    dx12.driver_version,
+                    vram_mb,
+                    dx12.raytracing_tier,
+                    dx12.sm_6_6
+                );
+                println!(
+                    "Vulkan (Experimental)     : loader={}, device={}, arch={}, api={}, vram={} MiB, shader_object={}, ray_query={}, rt_pipeline={}",
+                    vk.loader_present,
+                    if vk.device_found { vk.device_name.as_str() } else { "none" },
+                    if vk.architecture.is_empty() { "n/a" } else { vk.architecture.as_str() },
+                    if vk.api_version.is_empty() { "n/a" } else { vk.api_version.as_str() },
+                    vk.dedicated_vram_mb,
+                    vk.ext_shader_object,
+                    vk.ext_ray_query,
+                    vk.ext_ray_tracing_pipeline
+                );
+                println!(
+                    "Vulkan Stages Implemented : device_init={}, memory={}, gfx10_to_spirv={}, raster_compute={}, textures={}, sync={}, rt={}",
+                    vk.stages.device_init,
+                    vk.stages.memory_allocation,
+                    vk.stages.gfx10_to_spirv,
+                    vk.stages.raster_and_compute,
+                    vk.stages.texture_rendering,
+                    vk.stages.synchronization,
+                    vk.stages.hardware_ray_tracing
+                );
             }
             Ok(())
         }

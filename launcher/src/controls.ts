@@ -537,6 +537,16 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'renderBackend',
+    label: 'Rendering Backend',
+    description: 'Selects DirectX 12 (recommended) or the experimental Vulkan backend with isolated shader caches.',
+    control: 'select',
+    choices: [
+      ['dx12', 'DirectX 12 (Recommended)'],
+      ['vulkan', 'Vulkan (Experimental)'],
+    ],
+  },
+  {
     key: 'wideTiles',
     label: 'Wide Tile Raster Coalescing',
     description: 'Enables 64-bit wave mask optimization for compute tile dispatch.',
@@ -968,6 +978,7 @@ export const advancedDlssRtFields: string[] = [
   'rtPositionsMb',
   'f16Native',
   'wideTiles',
+  'renderBackend',
   'asyncCompute',
 ]
 

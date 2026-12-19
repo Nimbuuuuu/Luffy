@@ -18,6 +18,7 @@ larp-formats.workspace = true
 larp-game.workspace = true
 larp-pipeline.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
+larp-vk.workspace = true
 luffy-gpu-check = { path = "../luffy-gpu-check" }
 anyhow.workspace = true
 blake3.workspace = true

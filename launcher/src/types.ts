@@ -89,6 +89,7 @@ export interface LaunchOptions {
   rtPositionsMb: number | null
   f16Native: string
   wideTiles: string
+  renderBackend: string
   audioAsync: string
   audioPriority: string
   audioBufferMs: number | null

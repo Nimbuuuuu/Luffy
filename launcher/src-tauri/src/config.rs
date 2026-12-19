@@ -137,6 +137,7 @@ pub struct LaunchOptions {
     pub rt_positions_mb: Option<u16>,
     pub f16_native: String,
     pub wide_tiles: String,
+    pub render_backend: String,
     // Audio & input tuning
     pub audio_async: String,
     pub audio_priority: String,
@@ -223,6 +224,7 @@ impl Default for LaunchOptions {
             rt_positions_mb: None,
             f16_native: DEFAULT.into(),
             wide_tiles: DEFAULT.into(),
+            render_backend: "dx12".into(),
             audio_async: DEFAULT.into(),
             audio_priority: DEFAULT.into(),
             audio_buffer_ms: None,
@@ -743,6 +745,10 @@ impl Config {
         ensure!(
             matches!(options.wide_tiles.as_str(), "default" | "1" | "0"),
             "Choose a supported wave tiling mode"
+        );
+        ensure!(
+            matches!(options.render_backend.as_str(), "dx12" | "vulkan"),
+            "Choose DirectX 12 or Vulkan"
         );
         ensure!(
             matches!(options.audio_async.as_str(), "default" | "1" | "0"),

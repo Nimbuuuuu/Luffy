@@ -384,6 +384,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RT_POSITIONS_MB",
     "LARP_F16_NATIVE",
     "LARP_WIDE_TILES",
+    "LARP_RENDER_BACKEND",
     "LARP_AUDIO_ASYNC",
     "LARP_AUDIO_PRIORITY",
     "LARP_AUDIO_BUFFER_MS",
@@ -405,6 +406,14 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_COLOR_SHARPEN",
     "LARP_PIPELINE_EVICT_MS",
 ];
+
+pub fn backend_cache_dir(base: &Path, render_backend: &str) -> PathBuf {
+    if render_backend == "vulkan" {
+        base.join("vk")
+    } else {
+        base.to_path_buf()
+    }
+}
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
 /// so a value from an earlier run or the launcher's own environment cannot leak into this one.
@@ -471,10 +480,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     config::validate_path("cacheDir", &paths.cache_dir)?;
     config::validate_path("shaderReplace", &paths.shader_replace)?;
 
-    fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
+    let effective_cache_dir = backend_cache_dir(&paths.cache_dir, &config.launch.render_backend);
+    fs::create_dir_all(&effective_cache_dir).context("Creating the shader cache directory")?;
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
-        .env("LARP_CACHE_DIR", &paths.cache_dir);
+        .env("LARP_CACHE_DIR", &effective_cache_dir);
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
@@ -749,6 +759,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.wide_tiles != DEFAULT {
         child.env("LARP_WIDE_TILES", &launch.wide_tiles);
     }
+    child.env("LARP_RENDER_BACKEND", &launch.render_backend);
     if launch.audio_async != DEFAULT {
         child.env("LARP_AUDIO_ASYNC", &launch.audio_async);
     }

@@ -1503,5 +1503,9 @@ export default {
   "Profile applied": "프로필 적용됨",
   "Profile duplicated": "프로필 복제됨",
   "Profile removed": "프로필 삭제됨",
-  "Update provider saved": "업데이트 제공자 저장됨"
+  "Update provider saved": "업데이트 제공자 저장됨",
+  "Rendering Backend": "렌더링 백엔드",
+  "Selects DirectX 12 (recommended) or the experimental Vulkan backend with isolated shader caches.": "DirectX 12(권장) 또는 셰이더 캐시가 분리된 실험적 Vulkan 백엔드를 선택합니다.",
+  "DirectX 12 (Recommended)": "DirectX 12 (권장)",
+  "Vulkan (Experimental)": "Vulkan (실험적)",
 } satisfies Record<string, string>

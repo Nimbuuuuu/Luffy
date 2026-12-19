@@ -1287,5 +1287,9 @@ export default {
   "Profile applied": "Perfil aplicado",
   "Profile duplicated": "Perfil duplicado",
   "Profile removed": "Perfil removido",
-  "Update provider saved": "Provedor de atualização salvo"
+  "Update provider saved": "Provedor de atualização salvo",
+  "Rendering Backend": "Backend de renderização",
+  "Selects DirectX 12 (recommended) or the experimental Vulkan backend with isolated shader caches.": "Seleciona DirectX 12 (recomendado) ou o backend experimental Vulkan com caches de shaders isolados.",
+  "DirectX 12 (Recommended)": "DirectX 12 (Recomendado)",
+  "Vulkan (Experimental)": "Vulkan (Experimental)",
 } satisfies Record<string, string>

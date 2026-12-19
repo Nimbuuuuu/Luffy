@@ -1287,5 +1287,9 @@ export default {
   "Profile applied": "تم تطبيق الملف الشخصي",
   "Profile duplicated": "تم تكرار الملف الشخصي",
   "Profile removed": "تمت إزالة الملف الشخصي",
-  "Update provider saved": "تم حفظ مزود التحديث"
+  "Update provider saved": "تم حفظ مزود التحديث",
+  "Rendering Backend": "واجهة التصيير",
+  "Selects DirectX 12 (recommended) or the experimental Vulkan backend with isolated shader caches.": "يختار DirectX 12 (الموصى به) أو واجهة Vulkan التجريبية مع ذاكرة تخزين مؤقت معزولة للمظللات.",
+  "DirectX 12 (Recommended)": "DirectX 12 (موصى به)",
+  "Vulkan (Experimental)": "Vulkan (تجريبي)",
 } satisfies Record<string, string>

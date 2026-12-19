@@ -1287,5 +1287,9 @@ export default {
   "Profile applied": "Profil uygulandı",
   "Profile duplicated": "Profil çoğaltıldı",
   "Profile removed": "Profil kaldırıldı",
-  "Update provider saved": "Güncelleme sağlayıcısı kaydedildi"
+  "Update provider saved": "Güncelleme sağlayıcısı kaydedildi",
+  "Rendering Backend": "İşleme Arka Ucu",
+  "Selects DirectX 12 (recommended) or the experimental Vulkan backend with isolated shader caches.": "DirectX 12 (önerilen) veya izole gölgelendirici önbelleklerine sahip deneysel Vulkan arka ucunu seçer.",
+  "DirectX 12 (Recommended)": "DirectX 12 (Önerilen)",
+  "Vulkan (Experimental)": "Vulkan (Deneysel)",
 } satisfies Record<string, string>
