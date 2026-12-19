@@ -272,6 +272,7 @@ dependencies = [
  "larp-shader",
  "larp-tracy",
  "larp-ultrawide",
+ "larp-vk",
  "memchr",
  "mimalloc",
  "tracing",
@@ -425,6 +426,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-vk"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "windows-sys",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -490,6 +500,7 @@ dependencies = [
  "larp-game",
  "larp-pipeline",
  "larp-shader",
+ "larp-vk",
  "luffy-gpu-check",
  "serde_json",
  "windows",

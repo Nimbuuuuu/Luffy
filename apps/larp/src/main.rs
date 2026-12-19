@@ -358,8 +358,25 @@ fn show_config() -> Result<()> {
         .is_some_and(|d| d.join("shader-replace").is_dir())
         || PathBuf::from("target/shader-replace").is_dir();
 
-    println!("gpu             : {gpu_name} (vendor=0x{vendor_id:04x}, driver={driver_ver}, dedicated={vram_mb} MiB)");
+    let backend = std::env::var("LARP_RENDER_BACKEND")
+        .ok()
+        .and_then(|v| larp_vk::RenderBackend::parse(&v))
+        .unwrap_or_default();
+    let arch = larp_vk::NvidiaArchitecture::detect(&gpu_name);
+    let vk_caps = larp_vk::probe_vulkan_nvidia();
+
+    println!("gpu             : {gpu_name} (vendor=0x{vendor_id:04x}, arch={}, driver={driver_ver}, dedicated={vram_mb} MiB)", arch.label());
     println!("dxr_tier        : {dxr_tier}");
+    println!("render_backend  : {} (dx12=production, vulkan=experimental)", backend.as_str());
+    println!(
+        "vulkan_probe    : loader={}, device={}, api={}, shader_object={}, ray_query={}, rt_pipeline={}",
+        vk_caps.loader_present,
+        vk_caps.device_found,
+        if vk_caps.api_version.is_empty() { "n/a" } else { vk_caps.api_version.as_str() },
+        vk_caps.ext_shader_object,
+        vk_caps.ext_ray_query,
+        vk_caps.ext_ray_tracing_pipeline
+    );
     println!("profile         : {console}");
     println!("internal_res    : {internal_res}");
     println!("output_res      : {out_res}");

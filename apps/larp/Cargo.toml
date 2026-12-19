@@ -20,6 +20,7 @@ larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
+larp-vk.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
