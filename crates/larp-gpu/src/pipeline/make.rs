@@ -896,7 +896,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostLease<'_>> {
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
-    } else if waits_for_all() {
+    } else if wait_all_graphics() || waits_for_all() {
         // Non-lasting quad mask variants seamlessly fall back to their base
         // pipeline (`draw::State::quad_pipeline`) while workers finish building
         // them (#1640), eliminating multi-second title-thread stalls.
@@ -963,16 +963,17 @@ fn quad_variant_waits() -> bool {
 /// compile (a tenth of a second mostly; graphics ones are made on the
 /// waiting thread), so it is waited for too.
 fn waits_for_all() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
+    let on = HEARTBEAT.load(Ordering::Acquire) != 0;
+    static LOGGED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let code = u8::from(on);
+    if LOGGED.swap(code, Ordering::Relaxed) != code {
         tracing::info!(
             on,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
              watchdog is fed)"
         );
-        on
-    })
+    }
+    on
 }
 
 /// The title's watchdog heartbeat (0: not known for this build).
@@ -980,7 +981,7 @@ static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`).
 pub(crate) fn feed_watchdog_at(at: usize) {
-    HEARTBEAT.store(at, Ordering::Relaxed);
+    HEARTBEAT.store(at, Ordering::Release);
     feeder();
 }
 
@@ -3547,5 +3548,14 @@ mod tests {
         let a2 = shared(p2);
         assert!(Arc::ptr_eq(&a1, &a2));
         assert_eq!(DEDUPLICATED.load(Ordering::Relaxed), before_dups + 1);
+    }
+
+    #[test]
+    fn waits_for_all_does_not_cache_false_before_watchdog_initialization() {
+        let prev = HEARTBEAT.swap(0, Ordering::AcqRel);
+        assert!(!waits_for_all());
+        HEARTBEAT.store(0x1234_5678, Ordering::Release);
+        assert!(waits_for_all());
+        HEARTBEAT.store(prev, Ordering::Release);
     }
 }

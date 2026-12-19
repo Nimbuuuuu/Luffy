@@ -492,13 +492,39 @@ fn lowering_of(h: u64) -> Lowering {
     }
 }
 
+/// Parses `LARP_CLASSIFIER_UINT`: `Some(true)` for `1`/`on`/`true`,
+/// `Some(false)` for `0`/`off`/`false`, and `None` (host default) for unset,
+/// empty, `default`, `auto`, or unrecognized values.
+fn parse_classifier_uint_env(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        return None;
+    }
+    if matches!(trimmed, "1")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("true")
+    {
+        return Some(true);
+    }
+    if matches!(trimmed, "0")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+    {
+        return Some(false);
+    }
+    None
+}
+
 /// Whether the classifiers' packed tile flags are typed R32_UINT
-/// (`LARP_CLASSIFIER_UINT`, `1` on, `0` off): unset, on for an AMD host (read at each
-/// call, after the host device says its vendor), see [`lowering_of`].
+/// (`LARP_CLASSIFIER_UINT`, `1` on, `0` off): unset, empty, `default`, or
+/// invalid values fall back to `super::host_is_amd` (off on NVIDIA, on for AMD).
 fn classifier_uint() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
-        std::env::var("LARP_CLASSIFIER_UINT").ok().map(|v| !matches!(v.trim(), "0" | "off"))
+        parse_classifier_uint_env(std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref())
     });
     asked.unwrap_or_else(super::host_is_amd)
 }
@@ -919,6 +945,25 @@ mod tiled_shadow_tests {
                   0x191ecaed66eea3b1] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
+        }
+    }
+
+    #[test]
+    fn classifier_uint_env_handles_missing_empty_default_and_invalid_values_without_forcing_amd_path() {
+        for unset in [None, Some(""), Some("   "), Some("default"), Some("AUTO"), Some("invalid")] {
+            assert_eq!(super::parse_classifier_uint_env(unset), None, "{unset:?}");
+        }
+        for off in [Some("0"), Some("off"), Some("OFF"), Some("false"), Some(" False ")] {
+            assert_eq!(super::parse_classifier_uint_env(off), Some(false), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("ON"), Some("true"), Some(" True ")] {
+            assert_eq!(super::parse_classifier_uint_env(on), Some(true), "{on:?}");
+        }
+        // Default host_is_amd() is false on non-AMD hosts, keeping R32_UINT classifier disabled on RTX.
+        if !crate::emit::host_is_amd() && std::env::var_os("LARP_CLASSIFIER_UINT").is_none() {
+            for h in [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272] {
+                assert_eq!(super::lowering_of(h).uint_buffer, None, "{h:016x}");
+            }
         }
     }
 }

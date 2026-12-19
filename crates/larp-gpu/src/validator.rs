@@ -256,3 +256,172 @@ pub(crate) fn emit_gpu_pass_summary(
         now_ms()
     ));
 }
+
+/// The 11-stage rendering correctness contract from guest request to presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ContractStage {
+    GuestRequest = 0,
+    ShaderTranslation = 1,
+    PipelineSelection = 2,
+    DescriptorBinding = 3,
+    ResourceState = 4,
+    CommandRecording = 5,
+    GpuSubmission = 6,
+    GpuCompletion = 7,
+    ResourceOutput = 8,
+    SubsequentConsumer = 9,
+    FinalPresentation = 10,
+}
+
+impl ContractStage {
+    pub const COUNT: usize = 11;
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GuestRequest => "guest_request",
+            Self::ShaderTranslation => "shader_translation",
+            Self::PipelineSelection => "pipeline_selection",
+            Self::DescriptorBinding => "descriptor_binding",
+            Self::ResourceState => "resource_state",
+            Self::CommandRecording => "command_recording",
+            Self::GpuSubmission => "gpu_submission",
+            Self::GpuCompletion => "gpu_completion",
+            Self::ResourceOutput => "resource_output",
+            Self::SubsequentConsumer => "subsequent_consumer",
+            Self::FinalPresentation => "final_presentation",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractStatus {
+    Requested,
+    Pending,
+    Ready,
+    Recorded,
+    Submitted,
+    Completed,
+    Consumed,
+    Failed,
+    Unknown,
+}
+
+impl ContractStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Recorded => "recorded",
+            Self::Submitted => "submitted",
+            Self::Completed => "completed",
+            Self::Consumed => "consumed",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationState {
+    Confirmed,
+    Failed,
+    Unknown,
+}
+
+/// Per-operation trace tracking resource identity, generation, and explicit stage evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderContractTrace {
+    pub operation: &'static str,
+    pub resource_id: u64,
+    pub generation: u64,
+    pub stages: [ContractStatus; ContractStage::COUNT],
+}
+
+impl RenderContractTrace {
+    pub fn new(operation: &'static str, resource_id: u64, generation: u64) -> Self {
+        Self {
+            operation,
+            resource_id,
+            generation,
+            stages: [ContractStatus::Unknown; ContractStage::COUNT],
+        }
+    }
+
+    pub fn set(&mut self, stage: ContractStage, status: ContractStatus) {
+        self.stages[stage as usize] = status;
+    }
+
+    pub fn stage(&self, stage: ContractStage) -> ContractStatus {
+        self.stages[stage as usize]
+    }
+
+    /// Distinguishes API submission from fence-verified completion and consumer readback.
+    pub fn verification(&self) -> VerificationState {
+        if self.stages.contains(&ContractStatus::Failed) {
+            return VerificationState::Failed;
+        }
+        if self.stage(ContractStage::GpuCompletion) == ContractStatus::Completed
+            && matches!(
+                self.stage(ContractStage::SubsequentConsumer),
+                ContractStatus::Consumed | ContractStatus::Ready
+            )
+        {
+            return VerificationState::Confirmed;
+        }
+        VerificationState::Unknown
+    }
+}
+
+pub(crate) fn emit_contract_trace(trace: &RenderContractTrace) {
+    if !enabled() {
+        return;
+    }
+    let verification = match trace.verification() {
+        VerificationState::Confirmed => "confirmed",
+        VerificationState::Failed => "failed",
+        VerificationState::Unknown => "unknown",
+    };
+    send(format!(
+        "{{\"ts_ms\":{},\"kind\":\"render_contract\",\"op\":\"{}\",\"resource_id\":{},\"generation\":{},\"gpu_submission\":\"{}\",\"gpu_completion\":\"{}\",\"consumer\":\"{}\",\"verification\":\"{}\"}}",
+        now_ms(),
+        json_escape(trace.operation),
+        trace.resource_id,
+        trace.generation,
+        trace.stage(ContractStage::GpuSubmission).as_str(),
+        trace.stage(ContractStage::GpuCompletion).as_str(),
+        trace.stage(ContractStage::SubsequentConsumer).as_str(),
+        verification,
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contract_never_reports_confirmed_from_api_submission_alone() {
+        let mut trace = RenderContractTrace::new("rt_shadow_trace", 0xDEAD_BEEF, 42);
+        trace.set(ContractStage::GuestRequest, ContractStatus::Requested);
+        trace.set(ContractStage::ShaderTranslation, ContractStatus::Ready);
+        trace.set(ContractStage::PipelineSelection, ContractStatus::Ready);
+        trace.set(ContractStage::CommandRecording, ContractStatus::Recorded);
+        trace.set(ContractStage::GpuSubmission, ContractStatus::Submitted);
+
+        // Submitted without fence completion or consumer evidence must remain Unknown.
+        assert_eq!(trace.verification(), VerificationState::Unknown);
+
+        // Fence completion alone without consumer confirmation still remains Unknown.
+        trace.set(ContractStage::GpuCompletion, ContractStatus::Completed);
+        assert_eq!(trace.verification(), VerificationState::Unknown);
+
+        // Only when both fence completion and subsequent consumer are observed is it Confirmed.
+        trace.set(ContractStage::SubsequentConsumer, ContractStatus::Consumed);
+        assert_eq!(trace.verification(), VerificationState::Confirmed);
+
+        // Any failed stage promotes to Failed.
+        trace.set(ContractStage::ResourceOutput, ContractStatus::Failed);
+        assert_eq!(trace.verification(), VerificationState::Failed);
+    }
+}

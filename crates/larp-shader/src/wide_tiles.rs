@@ -85,4 +85,19 @@ mod tests {
         }
         assert_eq!(old_fields(old_word(256 + 7, 4, 1)), (7, 5, 1));
     }
+
+    #[test]
+    fn tile_encoding_preserves_coverage_borders_and_resolution_bounds() {
+        // 9-bit x (0..511, crossing x=256) and 8-bit y (0..255) tile coordinates.
+        let cases = [
+            (0u32, 0u32, 0x0001u32),     // fully lit, origin border
+            (79, 44, 0x0003),            // fully shadowed, 640x360 far corner
+            (255, 127, 0x2005),          // partial coverage, 8-bit x border
+            (256, 128, 0x4001),          // crossing x=256 packing boundary
+            (479, 255, 0x8001),          // 3840-wide max tile row (y=255)
+        ];
+        for (x, y, flags) in cases {
+            assert_eq!(fields(word(x, y, flags)), (x, y, flags));
+        }
+    }
 }
