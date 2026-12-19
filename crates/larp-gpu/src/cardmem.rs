@@ -601,7 +601,9 @@ pub(crate) fn small_card_margin(budget: u64) -> u64 {
 /// copy placement cap, or sooner if the card approaches its target (including
 /// [`small_card_margin`] on 8 GB class cards).
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
-    compaction_threshold_for(f, upscaler_on())
+    let unnamed = f.used.saturating_sub(crate::hostmem::now().total(crate::hostmem::Place::Card));
+    let extra_driver_lead = unnamed.saturating_sub(512 << 20).min(512 << 20);
+    compaction_threshold_for(f, upscaler_on()).saturating_sub(extra_driver_lead)
 }
 
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {

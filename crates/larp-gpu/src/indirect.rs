@@ -1123,7 +1123,14 @@ mod tests {
                     &mut resource,
                 )?
             };
-            resource.ok_or_else(windows::core::Error::empty)
+            resource.inspect(|res| {
+                let pool = match kind {
+                    D3D12_HEAP_TYPE_UPLOAD => crate::hostmem::Pool::Upload,
+                    D3D12_HEAP_TYPE_READBACK => crate::hostmem::Pool::ReadBack,
+                    _ => crate::hostmem::Pool::Bind,
+                };
+                crate::hostmem::committed(pool, &heap, res);
+            }).ok_or_else(windows::core::Error::empty)
         };
         const BUDGET_BYTES: u64 = 10 * 4;
         let upload = buffer(

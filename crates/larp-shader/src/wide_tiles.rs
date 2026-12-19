@@ -43,6 +43,12 @@ pub fn word(x: u32, y: u32, flags: u32) -> u32 {
     x | (y << 9) | ((flags << 16) & 0xFFFE_0000)
 }
 
+/// Checked variant of [`word`] enforcing the 9-bit `x` (`0..=511`) and 8-bit `y` (`0..=255`)
+/// shader ABI bounds so vertical coordinates >= 256 never overflow into `flags`.
+pub fn word_checked(x: u32, y: u32, flags: u32) -> Option<u32> {
+    (x <= 0x1FF && y <= 0xFF).then(|| word(x, y, flags))
+}
+
 pub fn fields(word: u32) -> (u32, u32, u32) {
     (word & 0x1FF, (word >> 9) & 0xFF, (word >> 16) | 1)
 }
