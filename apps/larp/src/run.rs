@@ -20,6 +20,25 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    if let Ok(raw) = std::env::var("LARP_RENDER_BACKEND")
+        && larp_vk::RenderBackend::parse(&raw) == Some(larp_vk::RenderBackend::VulkanExperimental)
+    {
+        let caps = larp_vk::init_vulkan_experimental().map_err(anyhow::Error::msg)?;
+        anyhow::bail!(
+            "Experimental Vulkan initialized {} ({}, api {}, VRAM {} MiB, migration slack {} MiB, effective budget {} MiB, shader_object={}, ray_query={}, rt_pipeline={}), \
+             but Stages 3-10 (GFX10-to-SPIR-V, Vulkan raster/compute, swapchain presentation) are not yet wired into larp-hle/larp-gpu. \
+             Refusing to silently fall back to DirectX 12; select DirectX 12 (Recommended) in WaveLauncher to play.",
+            caps.device_name,
+            caps.architecture,
+            caps.api_version,
+            caps.dedicated_vram_mb,
+            caps.migration_slack_mb,
+            caps.effective_vram_budget_mb,
+            caps.ext_shader_object,
+            caps.ext_ray_query,
+            caps.ext_ray_tracing_pipeline,
+        );
+    }
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;

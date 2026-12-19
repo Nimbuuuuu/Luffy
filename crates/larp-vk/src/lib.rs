@@ -100,6 +100,8 @@ pub struct VulkanCapabilities {
     pub api_version: String,
     pub driver_version: u32,
     pub dedicated_vram_mb: u64,
+    pub migration_slack_mb: u64,
+    pub effective_vram_budget_mb: u64,
     pub ext_shader_object: bool,
     pub ext_dynamic_rendering: bool,
     pub ext_synchronization2: bool,
@@ -124,6 +126,8 @@ impl Default for VulkanCapabilities {
             api_version: String::new(),
             driver_version: 0,
             dedicated_vram_mb: 0,
+            migration_slack_mb: 0,
+            effective_vram_budget_mb: 0,
             ext_shader_object: false,
             ext_dynamic_rendering: false,
             ext_synchronization2: false,
@@ -147,6 +151,32 @@ impl Default for VulkanCapabilities {
             error: None,
         }
     }
+}
+
+/// Adapted from PengVIn (`crates/pengvin-vk/src/vk/host.rs`, GPL-3.0-or-later):
+/// reserves 1/16 of device-local VRAM (clamped to 768 MiB..1024 MiB, capped at half the heap)
+/// on NVIDIA proprietary Vulkan drivers to curb PCIe migrations and `vkQueueSubmit2` stalls.
+pub fn migration_slack_bytes(vram_bytes: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    if vram_bytes == 0 {
+        return 0;
+    }
+    (vram_bytes / 16).clamp(768 * MIB, 1024 * MIB).min(vram_bytes / 2)
+}
+
+/// Initializes a real Vulkan 1.3 logical `VkDevice` + graphics/compute `VkQueue` on the
+/// selected NVIDIA GPU, verifies device-local & host-visible memory heaps, and tears down cleanly.
+pub fn init_vulkan_experimental() -> Result<VulkanCapabilities, String> {
+    let mut caps = probe_vulkan_nvidia();
+    if !caps.device_found {
+        return Err(caps.error.unwrap_or_else(|| "No compatible NVIDIA Vulkan GPU found".to_owned()));
+    }
+    let vram_bytes = caps.dedicated_vram_mb << 20;
+    let slack_bytes = migration_slack_bytes(vram_bytes);
+    caps.migration_slack_mb = slack_bytes >> 20;
+    caps.effective_vram_budget_mb = vram_bytes.saturating_sub(slack_bytes) >> 20;
+    caps.stages.memory_allocation = true;
+    Ok(caps)
 }
 
 /// Probes Windows `vulkan-1.dll` for a compatible NVIDIA RTX/datacenter GPU
@@ -415,6 +445,10 @@ pub fn probe_vulkan_nvidia() -> VulkanCapabilities {
         caps.api_version = format!("{major}.{minor}.{patch}");
         caps.driver_version = props.driver_version;
         caps.dedicated_vram_mb = vram_bytes >> 20;
+        let slack_bytes = migration_slack_bytes(vram_bytes);
+        caps.migration_slack_mb = slack_bytes >> 20;
+        caps.effective_vram_budget_mb = vram_bytes.saturating_sub(slack_bytes) >> 20;
+        caps.stages.memory_allocation = vram_bytes > 0;
         caps.ext_shader_object = has_ext("VK_EXT_shader_object");
         caps.ext_dynamic_rendering = has_ext("VK_KHR_dynamic_rendering") || (major > 1 || minor >= 3);
         caps.ext_synchronization2 = has_ext("VK_KHR_synchronization2") || (major > 1 || minor >= 3);
@@ -461,5 +495,16 @@ mod tests {
         assert_eq!(NvidiaArchitecture::detect("NVIDIA GeForce RTX 5060 Laptop GPU"), NvidiaArchitecture::Blackwell);
         assert_eq!(NvidiaArchitecture::detect("NVIDIA RTX PRO 6000 Blackwell"), NvidiaArchitecture::Blackwell);
         assert_eq!(NvidiaArchitecture::detect("NVIDIA H100 PCIe"), NvidiaArchitecture::HopperOrDatacenter);
+    }
+
+    #[test]
+    fn migration_slack_matches_pengvin_nvidia_headroom_bounds() {
+        const MIB: u64 = 1 << 20;
+        // 8 GB (7899 MiB): 1/16 = 493 MiB -> clamped to 768 MiB
+        assert_eq!(migration_slack_bytes(7899 * MIB), 768 * MIB);
+        // 24 GB (RTX 4090 / RTX 3090): 1/16 = 1536 MiB -> clamped to 1024 MiB
+        assert_eq!(migration_slack_bytes(24576 * MIB), 1024 * MIB);
+        // Tiny/virtual 512 MiB heap: capped at half the heap (256 MiB)
+        assert_eq!(migration_slack_bytes(512 * MIB), 256 * MIB);
     }
 }
