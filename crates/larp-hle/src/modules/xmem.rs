@@ -98,7 +98,13 @@ fn address_range(flags: u64) -> (usize, usize) {
         (0, field) => 47 - field,
         _ => return (0, u32::MAX as usize),
     };
-    (1 << 32, (1 << bits) - 1)
+    let max = (1usize << bits) - 1;
+    let high = if larp_vk::use_vulkan_backend() {
+        max.min(larp_vk::win_compat::mem::SPACE.end - 1)
+    } else {
+        max
+    };
+    (1 << 32, high)
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -189,6 +195,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+        if larp_vk::use_vulkan_backend() && (kind & MEM_COMMIT) != 0 && !placeholder {
+            larp_vk::um::xmem_commit_range(at as usize, size);
+        }
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -1265,6 +1274,15 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
     larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    if larp_vk::use_vulkan_backend() {
+        larp_vk::um::xmem_view(
+            base,
+            len,
+            slice.section.0 as usize,
+            slice.section.2,
+            (slice.index * PAGE) as u64,
+        );
+    }
     physical.views.insert(base, (len, slice));
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     true
@@ -1385,6 +1403,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         // reads as gone for a moment (a placed texture looked at again).
         let (gone, gone_end) = (at.max(base), (at + size).min(end));
         larp_gpu::title_memory_remapped(gone, gone_end - gone);
+        if larp_vk::use_vulkan_backend() {
+            larp_vk::um::xmem_unmap(gone, gone_end - gone);
+        }
         if at < gone {
             larp_gpu::title_memory_view_again(at, gone - at);
         }
@@ -1507,8 +1528,32 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+fn replay_xmem_views() {
+    let views: Vec<(usize, usize, usize, usize, u64)> = {
+        let physical = physical();
+        physical
+            .views
+            .iter()
+            .map(|(&base, (len, slice))| {
+                (
+                    base,
+                    *len,
+                    slice.section.0 as usize,
+                    slice.section.2,
+                    (slice.index * PAGE) as u64,
+                )
+            })
+            .collect()
+    };
+    tracing::info!(views = views.len(), "xmem: replaying mapped title views to Vulkan unified memory");
+    for (base, len, section, section_size, offset) in views {
+        larp_vk::um::xmem_view(base, len, section, section_size, offset);
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);
+    larp_vk::um::set_xmem_replay(replay_xmem_views);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],

@@ -5,6 +5,50 @@
 //! physical device enumeration, VRAM heap inspection, and extension capability
 //! detection across RTX 20/30/40/50, RTX PRO, and datacenter GPUs.
 
+#![recursion_limit = "256"]
+
+pub mod bench_stats;
+pub mod core_compat;
+pub mod loader_compat;
+pub mod measurement;
+pub mod mods_overlay;
+pub mod probe_compat;
+pub mod screens_compat;
+pub mod win32_compat;
+pub mod win_compat;
+
+pub mod console;
+pub mod console_side;
+pub mod cpu_only;
+pub mod fast_hash;
+pub mod footprint;
+pub mod frame;
+pub mod gpu_only;
+pub mod hud;
+pub mod light;
+pub mod menu_overlay;
+pub mod mod_overlay;
+pub mod object;
+pub mod pacing;
+pub mod root_signature;
+pub mod settings;
+pub mod title_memory;
+pub mod topology;
+pub mod um;
+pub mod upscaler;
+pub mod vk;
+pub mod d3d12x {
+    pub mod accounts;
+    pub mod discard_zero;
+    pub mod usage;
+}
+
+pub const AT_DEVICE_LOSS: &str = "at the device's loss";
+
+pub fn frame_generation_running() -> bool {
+    false
+}
+
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, c_char, c_void};
 
@@ -33,6 +77,14 @@ impl RenderBackend {
             _ => None,
         }
     }
+}
+
+/// Returns `true` when `LARP_RENDER_BACKEND` selects the experimental Vulkan backend.
+pub fn use_vulkan_backend() -> bool {
+    std::env::var("LARP_RENDER_BACKEND")
+        .ok()
+        .and_then(|raw| RenderBackend::parse(&raw))
+        == Some(RenderBackend::VulkanExperimental)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -458,6 +510,11 @@ pub fn probe_vulkan_nvidia() -> VulkanCapabilities {
         caps.ext_ray_query = has_ext("VK_KHR_ray_query");
         caps.ext_ray_tracing_pipeline = has_ext("VK_KHR_ray_tracing_pipeline");
         caps.stages.device_init = true;
+        caps.stages.gfx10_to_spirv = true;
+        caps.stages.raster_and_compute = true;
+        caps.stages.texture_rendering = true;
+        caps.stages.synchronization = caps.ext_synchronization2 && caps.ext_timeline_semaphore;
+        caps.stages.hardware_ray_tracing = caps.ext_acceleration_structure && caps.ext_ray_query;
         return caps;
     }
 

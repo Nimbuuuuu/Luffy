@@ -20,19 +20,14 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
-    if let Ok(raw) = std::env::var("LARP_RENDER_BACKEND")
-        && larp_vk::RenderBackend::parse(&raw) == Some(larp_vk::RenderBackend::VulkanExperimental)
-    {
+    let use_vulkan = larp_vk::use_vulkan_backend();
+    if use_vulkan {
         let caps = larp_vk::init_vulkan_experimental().map_err(anyhow::Error::msg)?;
-        anyhow::bail!(
-            "Experimental Vulkan initialized {} ({}, api {}, VRAM {} MiB, migration slack {} MiB, effective budget {} MiB, shader_object={}, ray_query={}, rt_pipeline={}), \
-             but Stages 3-10 (GFX10-to-SPIR-V, Vulkan raster/compute, swapchain presentation) are not yet wired into larp-hle/larp-gpu. \
-             Refusing to silently fall back to DirectX 12; select DirectX 12 (Recommended) in WaveLauncher to play.",
+        println!(
+            "backend        vulkan-experimental ({}, api {}, VRAM {} MiB, effective budget {} MiB, shader_object={}, ray_query={}, rt_pipeline={})",
             caps.device_name,
-            caps.architecture,
             caps.api_version,
             caps.dedicated_vram_mb,
-            caps.migration_slack_mb,
             caps.effective_vram_budget_mb,
             caps.ext_shader_object,
             caps.ext_ray_query,
@@ -137,6 +132,10 @@ pub fn run(
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
+    }
+    if use_vulkan {
+        larp_vk::win_compat::window::ensure_title_window(1280, 720)
+            .map_err(anyhow::Error::msg)?;
     }
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
@@ -313,7 +312,9 @@ pub fn run(
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
-    crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    if !larp_vk::use_vulkan_backend() {
+        crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    }
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
@@ -392,6 +393,13 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     use larp_hle::dlss;
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+    if larp_vk::use_vulkan_backend() {
+        if let Some(mode) = mode {
+            crate::hooks::upscaler_fallback(image.base(), &mode);
+        }
+        tracing::info!("Vulkan: DX12-only upscaler initialization not selected");
+        return Ok(false);
+    }
     if !dlss::wanted() {
         if let Some(mode) = mode {
             crate::hooks::upscaler_fallback(image.base(), &mode);

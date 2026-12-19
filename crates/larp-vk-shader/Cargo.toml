@@ -1,0 +1,23 @@
+[package]
+name = "larp-vk-shader"
+description = "Ported from PengVIn (pengvin-shader): Xbox shader containers and GFX10-to-SPIR-V translation for Luffy's Vulkan backend."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sha2 = "0.10"
+smallvec = "1.16"
+thiserror.workspace = true
+zlib-rs.workspace = true
+
+[features]
+op-tally = []
+
+[lints]
+workspace = true
+
+[build-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }

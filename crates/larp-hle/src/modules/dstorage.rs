@@ -34,6 +34,35 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+enum ReadDestination {
+    Dx12(Destination),
+    Vk(larp_vk_gpu::streamed::Destination),
+}
+
+impl ReadDestination {
+    fn is_buffer(&self) -> bool {
+        matches!(
+            self,
+            Self::Dx12(Destination::Buffer(_))
+                | Self::Vk(larp_vk_gpu::streamed::Destination::Buffer(_))
+        )
+    }
+
+    fn is_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::Dx12(Destination::Refused) | Self::Vk(larp_vk_gpu::streamed::Destination::Refused)
+        )
+    }
+
+    fn landed(self, ok: bool) {
+        match self {
+            Self::Dx12(d) => larp_gpu::mips::landed(d, ok),
+            Self::Vk(d) => larp_vk_gpu::streamed::landed(d, ok),
+        }
+    }
+}
+
 mod inflate_cache;
 mod stats;
 mod store;
@@ -436,7 +465,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<ReadDestination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -456,7 +485,7 @@ struct Job {
     seq: u64,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
-    into: Option<Destination>,
+    into: Option<ReadDestination>,
     staging: u64,
     queued: Stamp,
 }
@@ -618,7 +647,7 @@ fn work(scheduler: &'static Scheduler) {
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+        if job.into.as_ref().is_some_and(ReadDestination::is_buffer) && job.staging > 0 {
             let mut lanes = scheduler.lock();
             lanes.release_staging(&mut job);
             if std::mem::take(&mut lanes.starved) {
@@ -632,7 +661,7 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+            into.landed(result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
@@ -856,7 +885,7 @@ fn staging_bytes(request: &Request) -> u64 {
 /// without holding the scheduler lock.
 fn drop_unrun(command: Command) {
     if let Command::Read(_, Some(into)) = command {
-        larp_gpu::mips::landed(into, false);
+        into.landed(false);
     }
 }
 
@@ -899,7 +928,7 @@ fn close_lane(id: u64) {
     drop(lanes);
     drop(dropped_requests);
     for into in dropped {
-        larp_gpu::mips::landed(into, false);
+        into.landed(false);
     }
 }
 
@@ -1019,7 +1048,7 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(QueuedRequest, Option<Destination>),
+    Read(QueuedRequest, Option<ReadDestination>),
     Status(Status),
 }
 
@@ -1050,9 +1079,20 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    let into = request
-        .address_destination()
-        .map(|(at, len)| larp_gpu::mips::destination(at, len));
+    let into = if larp_vk::use_vulkan_backend() {
+        request.address_destination().map(|(at, len)| {
+            let dest = if larp_vk_gpu::streamed::started() {
+                larp_vk_gpu::streamed::destination(at, len)
+            } else {
+                larp_vk_gpu::streamed::Destination::Title
+            };
+            ReadDestination::Vk(dest)
+        })
+    } else {
+        request
+            .address_destination()
+            .map(|(at, len)| ReadDestination::Dx12(larp_gpu::mips::destination(at, len)))
+    };
     queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
@@ -1197,7 +1237,7 @@ fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(request: &Request, into: Option<&ReadDestination>) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1227,7 +1267,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        if matches!(into, None | Some(Destination::Refused)) {
+        if into.is_none_or(ReadDestination::is_refused) {
             return Err(fail(E_INVALIDARG, "copying"));
         }
         // A file read into a title address is the kernel's write, and the
@@ -1572,14 +1612,15 @@ fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<()
 /// such a buffer, is no memory to write: the request fails.
 fn into_destination(
     request: &Request,
-    into: Option<&Destination>,
+    into: Option<&ReadDestination>,
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: into the destination");
     match into {
-        Some(Destination::Title) => {}
-        Some(Destination::Buffer(_)) => {
+        Some(ReadDestination::Dx12(Destination::Title))
+        | Some(ReadDestination::Vk(larp_vk_gpu::streamed::Destination::Title)) => {}
+        Some(ReadDestination::Dx12(Destination::Buffer(_))) => {
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
@@ -1593,13 +1634,26 @@ fn into_destination(
             zero_rest(out, written);
             return Ok(());
         }
+        Some(ReadDestination::Vk(larp_vk_gpu::streamed::Destination::Buffer(hold))) => {
+            let whole = hold.len().max(len);
+            // SAFETY: `hold` keeps the streamed staging buffer alive until `landed`.
+            let out = unsafe { std::slice::from_raw_parts_mut(hold.at(), whole) };
+            let written = fill(&mut out[..len])?;
+            zero_rest(out, written);
+            return Ok(());
+        }
         // (None: a page destination, which `execute` fails before.)
-        Some(Destination::Refused) | None => return Err(E_INVALIDARG),
+        Some(ReadDestination::Dx12(Destination::Refused))
+        | Some(ReadDestination::Vk(larp_vk_gpu::streamed::Destination::Refused))
+        | None => return Err(E_INVALIDARG),
     }
+    let is_vk = matches!(into, Some(ReadDestination::Vk(_)));
     // Opens the guarded blocks. `fill` writes from user mode (a file read is
     // read beside first, see `execute`), so a block guarded again meanwhile
     // faults into the guard instead of failing the write.
-    larp_gpu::kernel_write_begins(request.destination as usize, len);
+    if !is_vk {
+        larp_gpu::kernel_write_begins(request.destination as usize, len);
+    }
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -1608,7 +1662,11 @@ fn into_destination(
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    larp_gpu::kernel_wrote(request.destination as usize, len);
+    if is_vk {
+        larp_vk_gpu::rewritten_all_views(request.destination as u64, len as u64);
+    } else {
+        larp_gpu::kernel_wrote(request.destination as usize, len);
+    }
     #[cfg(test)]
     inflate_cache::tests::NOTIFIED.set(Some((request.destination as usize, len)));
     done.map(drop)
@@ -1941,13 +1999,13 @@ mod queue_tests {
             destination_size: 4,
             ..request
         };
-        assert!(matches!(execute(&overflow, Some(&Destination::Title)), Err(END_OF_FILE)));
+        assert!(matches!(execute(&overflow, Some(&ReadDestination::Dx12(Destination::Title))), Err(END_OF_FILE)));
         assert_eq!(out, [0xa5; 4]);
         let empty = Request { source_size: 0, ..overflow };
         assert!(read_file_bytes(&empty).unwrap().is_empty());
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, ..overflow };
-        assert!(matches!(execute(&in_range, Some(&Destination::Title)), Ok(Served::Plain)));
+        assert!(matches!(execute(&in_range, Some(&ReadDestination::Dx12(Destination::Title))), Ok(Served::Plain)));
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();

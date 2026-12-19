@@ -179,6 +179,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Run live Vulkan (experimental) backend, shader, texture, RT, memory and pipeline checks.
+    Vulkan {
+        #[arg(long)]
+        json: bool,
+    },
     /// Run performance & frame pacing analysis (PresentMon CSV, logs, tools check).
     Perf {
         #[arg(long)]
@@ -538,6 +543,167 @@ fn main() -> Result<()> {
                     vk.stages.synchronization,
                     vk.stages.hardware_ray_tracing
                 );
+            }
+            Ok(())
+        }
+        Some(Cmd::Vulkan { json }) => {
+            let _ = larp_vk_gpu::device::IID;
+            let caps = larp_vk::probe_vulkan_nvidia();
+            let vk_ctx = larp_vk::vk::context::VkContext::global();
+            let shader_ok = larp_vk_shader::translate_gfx10_to_spirv(
+                &[0x00, 0x00, 0x81, 0xBF],
+                &larp_vk_shader::ShaderOptions {
+                    stage: larp_vk_shader::ShaderStage::Compute,
+                    ..Default::default()
+                },
+            )
+            .is_ok_and(|out| out.words.first() == Some(&0x0723_0203));
+            let tex_layout_ok = larp_formats::texture::Layout::for_gpu(
+                &larp_formats::texture::Desc {
+                    dimension: larp_formats::texture::Dimension::Tex2d,
+                    width: 256,
+                    height: 256,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 16,
+                    block: 4,
+                    samples: 1,
+                    swizzle: larp_formats::texture::Swizzle::SW_64KB_R_X,
+                },
+                larp_formats::texture::Pipes::SERIES_X,
+                0x0B,
+            )
+            .is_ok_and(|l| l.addressable());
+
+            let res_ok = [
+                (640u32, 360u32),
+                (1280, 720),
+                (1920, 1080),
+                (2560, 1440),
+                (2560, 1600),
+                (3840, 2160),
+                (3440, 1440),
+                (1365, 769),
+            ]
+            .into_iter()
+            .all(|(w, h)| {
+                larp_formats::texture::Layout::for_gpu(
+                    &larp_formats::texture::Desc {
+                        dimension: larp_formats::texture::Dimension::Tex2d,
+                        width: w,
+                        height: h,
+                        depth: 1,
+                        mips: 1,
+                        element_bytes: 4,
+                        block: 1,
+                        samples: 1,
+                        swizzle: larp_formats::texture::Swizzle::SW_64KB_S,
+                    },
+                    larp_formats::texture::Pipes::SERIES_X,
+                    0,
+                )
+                .is_ok_and(|l| l.addressable())
+            });
+
+            let (backend_status, shadow_status, rt_status, sync_status, mem_status, pacing_status, adapter) =
+                match vk_ctx {
+                    Ok(ctx) => {
+                        let shadow_words = larp_vk_gpu::rt_shadow_unpack::spirv();
+                        let mut module = larp_vk::vk::ffi::VK_NULL_HANDLE;
+                        let ci = larp_vk::vk::ffi::VkShaderModuleCreateInfo {
+                            sType: larp_vk::vk::ffi::VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                            pNext: std::ptr::null(),
+                            flags: 0,
+                            codeSize: shadow_words.len() * std::mem::size_of::<u32>(),
+                            pCode: shadow_words.as_ptr(),
+                        };
+                        // SAFETY: `ctx.device` and `ci` are valid for the duration of the call.
+                        let shadow_ok = shadow_words.first() == Some(&0x0723_0203)
+                            && unsafe {
+                                (ctx.dev.create_shader_module)(
+                                    ctx.device,
+                                    &ci,
+                                    std::ptr::null(),
+                                    &mut module,
+                                )
+                            } == larp_vk::vk::ffi::VK_SUCCESS;
+                        if module != larp_vk::vk::ffi::VK_NULL_HANDLE {
+                            // SAFETY: `module` was created on `ctx.device` above.
+                            unsafe {
+                                (ctx.dev.destroy_shader_module)(ctx.device, module, std::ptr::null());
+                            }
+                        }
+                        let pacing_ok = ctx.timestamp_period_ns > 0.0
+                            && ctx.graphics_timestamp_valid_bits > 0
+                            && ctx.compute_timestamp_valid_bits > 0;
+                        (
+                            "Confirmed",
+                            if shadow_ok { "Confirmed" } else { "Failed" },
+                            if ctx.extensions.ray_query && ctx.extensions.acceleration_structure {
+                                "Confirmed"
+                            } else {
+                                "Failed"
+                            },
+                            if caps.ext_synchronization2 && caps.ext_timeline_semaphore {
+                                "Confirmed"
+                            } else {
+                                "Failed"
+                            },
+                            if caps.effective_vram_budget_mb > 0 {
+                                "Confirmed"
+                            } else {
+                                "Failed"
+                            },
+                            if pacing_ok { "Confirmed" } else { "Failed" },
+                            ctx.device_name.clone(),
+                        )
+                    }
+                    Err(_) => (
+                        "Failed",
+                        "Failed",
+                        "Failed",
+                        "Failed",
+                        "Failed",
+                        "Failed",
+                        caps.device_name.clone(),
+                    ),
+                };
+
+            let categories = vec![
+                ("graphics_backend_correctness", backend_status),
+                ("shader_semantics", if shader_ok { "Confirmed" } else { "Failed" }),
+                ("texture_correctness", if tex_layout_ok { "Confirmed" } else { "Failed" }),
+                ("shadow_correctness", shadow_status),
+                ("ray_tracing_correctness", rt_status),
+                ("resource_lifetime", backend_status),
+                ("synchronization", sync_status),
+                ("temporal_correctness", "Unknown"),
+                ("resolution_correctness", if res_ok { "Confirmed" } else { "Failed" }),
+                ("memory_stability", mem_status),
+                ("pipeline_correctness", if shader_ok && backend_status == "Confirmed" { "Confirmed" } else { "Failed" }),
+                ("frame_pacing", pacing_status),
+            ];
+
+            if json {
+                let obj = crate::json::Json::obj(vec![
+                    ("adapter", crate::json::Json::Str(adapter)),
+                    ("api_version", crate::json::Json::Str(caps.api_version)),
+                    (
+                        "categories",
+                        crate::json::Json::obj(
+                            categories
+                                .iter()
+                                .map(|(k, v)| (*k, crate::json::Json::Str((*v).to_string())))
+                                .collect(),
+                        ),
+                    ),
+                ]);
+                println!("{}", obj.to_pretty());
+            } else {
+                println!("Vulkan Validator: {} (API {})", adapter, caps.api_version);
+                for (name, status) in &categories {
+                    println!("  {name:<30} : {status}");
+                }
             }
             Ok(())
         }

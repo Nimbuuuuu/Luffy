@@ -1,0 +1,36 @@
+[package]
+name = "larp-vk-gpu"
+description = "Ported from PengVIn (pengvin-gpu): D3D12.X command streams, descriptor binding, pipeline compilation, and host ray tracing on Vulkan."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+iced-x86.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+larp-formats.workspace = true
+larp-loader.workspace = true
+larp-vk.workspace = true
+larp-vk-shader.workspace = true
+resvg = { version = "0.49", default-features = false }
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+smallvec = "1.16"
+tempfile = "3.27"
+tracing.workspace = true
+zlib-rs.workspace = true
+zstd = { version = "0.13", default-features = false }
+
+[features]
+diagnostics = ["larp-vk/diagnostics"]
+op-tally = ["larp-vk-shader/op-tally"]
+
+[build-dependencies]
+glslang = "0.9.1"
+
+[lints]
+workspace = true

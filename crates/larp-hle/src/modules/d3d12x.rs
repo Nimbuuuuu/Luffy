@@ -23,6 +23,18 @@ extern "system" fn create_device(
     device::create(adapter, parameters, iid, out)
 }
 
+extern "system" fn create_device_vk(
+    adapter: *const c_void,
+    parameters: *const u32,
+    iid: *const larp_vk_gpu::object::Iid,
+    out: *mut *const larp_vk_gpu::object::Object,
+) -> larp_vk_gpu::object::HRESULT {
+    larp_vk_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
+    larp_vk_gpu::on_failure(host_gpu_failed);
+    // SAFETY: forwarded from D3D12XboxCreateDevice with identical Win64 ABI.
+    unsafe { larp_vk_gpu::device::create(adapter, parameters, iid, out) }
+}
+
 /// A host GPU failure ends the run like a crash: reported to the crash log,
 /// then the process ends as the console ends a title.
 fn host_gpu_failed(what: &str) -> ! {
@@ -39,6 +51,10 @@ fn host_gpu_failed(what: &str) -> ! {
 /// folder of the cache) across runs, and its compiled pipelines beside it
 /// (`pipelines`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
+    if larp_vk::use_vulkan_backend() {
+        let _ = std::fs::create_dir_all(&dir);
+        return;
+    }
     larp_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
@@ -55,10 +71,45 @@ pub use larp_gpu::shader_replace;
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
 /// threads wait for pipelines.
 pub fn feed_watchdog_at(at: usize) {
+    if larp_vk::use_vulkan_backend() {
+        return;
+    }
     larp_gpu::pipeline::feed_watchdog_at(at);
 }
 
 pub(crate) fn module() -> HleModule {
+    if larp_vk::use_vulkan_backend() {
+        return HleModule {
+            name: "d3d12x",
+            dlls: &["d3d12_xs.dll"],
+            exports: vec![
+                HleExport {
+                    name: "D3D12ConfigureVirtualMemoryX",
+                    address: larp_vk_gpu::device::configure_virtual_memory as *const () as usize,
+                },
+                HleExport {
+                    name: "D3D12XboxCreateDevice",
+                    address: create_device_vk as *const () as usize,
+                },
+                HleExport {
+                    name: "D3D12SerializeRootSignature",
+                    address: larp_vk_gpu::root::serialize as *const () as usize,
+                },
+                HleExport {
+                    name: "D3D12SerializeVersionedRootSignature",
+                    address: larp_vk_gpu::root::serialize_versioned as *const () as usize,
+                },
+                HleExport {
+                    name: "D3D12CreateRootSignatureDeserializer",
+                    address: larp_vk_gpu::root::create_deserializer as *const () as usize,
+                },
+                HleExport {
+                    name: "IID_ID3D12Device",
+                    address: (&raw const larp_vk_gpu::device::IID) as usize,
+                },
+            ],
+        };
+    }
     HleModule {
         name: "d3d12x",
         dlls: &["d3d12_xs.dll"],

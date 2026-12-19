@@ -60,6 +60,31 @@ type This = *const Object;
 /// 1: enabled (HDR10 when `hdr = on` / `LARP_HDR=1` and the Windows display is in HDR),
 /// 2: disabled (SDR).
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    if larp_vk::use_vulkan_backend() {
+        if !larp_vk_gpu::settings::settings().hdr.on {
+            tracing::debug!(preference, "Vulkan HDR mode: disabled (SDR presentation)");
+            return 2;
+        }
+        if larp_vk_gpu::vk::probe_hdr10_surface() {
+            let s = *larp_vk_gpu::vk::hdr_settings();
+            if !info.is_null() {
+                // SAFETY: title-provided out struct of 3 f32s (`XDisplayHdrModeInfo`).
+                unsafe {
+                    info.cast::<[f32; 3]>().write([s.min, s.peak, s.full_frame]);
+                }
+            }
+            tracing::info!(
+                preference,
+                min = s.min,
+                max = s.peak,
+                max_full = s.full_frame,
+                "Vulkan HDR mode: enabled (HDR10)"
+            );
+            return 1;
+        }
+        tracing::debug!(preference, "Vulkan HDR mode: disabled (display SDR)");
+        return 2;
+    }
     if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
